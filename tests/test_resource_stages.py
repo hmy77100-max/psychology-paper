@@ -29,7 +29,7 @@ class ResourceStageTests(unittest.TestCase):
         receipt.update(read_complete=True, output_ref="test-output-" + str(delivery["stage_id"]))
         return receipt
 
-    def test_historical_exact_size_failure_and_staged_complete_union(self):
+    def test_historical_exact_size_bundle_is_complete_in_one_call_or_in_stages(self):
         api = self.api()
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
@@ -40,28 +40,33 @@ class ResourceStageTests(unittest.TestCase):
                 (skill / f"r{i}.md").write_text("x" * size, encoding="utf-8")
             manifest = {"skill": "manuscript-writing", "always_load": [f"./r{i}.md" for i in range(5)], "conditional_loads": {name.split('.')[1]: [f"./r{i+5}.md"] for i, name in enumerate(SUPPLEMENTS)}}
             (skill / "manifest.yaml").write_text(json.dumps(manifest), encoding="utf-8")
-            with self.assertRaisesRegex(loader.ResourceBudgetError, "14493.*12000"):
-                loader.load_skill_resources(skill="manuscript-writing", selectors=SUPPLEMENTS, plugin_root=root)
+            direct = loader.load_skill_resources(skill="manuscript-writing", selectors=SUPPLEMENTS, plugin_root=root)
+            self.assertEqual([len(resource.content) for resource in direct.resources], sizes)
             args = self.args(plugin_root=root)
             plan = api.build_plan(**args)
             self.assertEqual(plan["total_unique_chars"], 14493)
+            self.assertEqual(direct.total_chars, plan["total_unique_chars"])
             self.assertEqual([s["chars"] for s in plan["stages"]], [4490, 1648, 5450, 2905])
+            bounded_plan = api.build_plan(**args, max_chars=6000)
+            self.assertEqual(bounded_plan["stages"], plan["stages"])
             receipts = []
-            for stage in plan["stages"]:
-                output = api.load_stage(**args, stage_id=stage["id"], receipts=receipts)
-                self.assertEqual(output["status"], "DELIVERED_NOT_ACKNOWLEDGED")
-                receipts.append(self.acknowledge(output))
-            self.assertEqual(api.check_coverage(**args, receipts=receipts)["status"], "ACKNOWLEDGED")
+            for stage in bounded_plan["stages"]:
+                delivery = api.load_stage(**args, max_chars=6000, stage_id=stage["id"], receipts=receipts)
+                self.assertEqual(delivery["status"], "DELIVERED_NOT_ACKNOWLEDGED")
+                receipts.append(self.acknowledge(delivery))
+            self.assertEqual(api.check_coverage(**args, max_chars=6000, receipts=receipts)["status"], "ACKNOWLEDGED")
 
-    def test_current_failure_is_not_hidden_by_default_load(self):
+    def test_direct_and_staged_loads_cover_the_same_selected_union(self):
         api = self.api()
-        with self.assertRaises(loader.ResourceBudgetError):
-            loader.load_skill_resources(skill="manuscript-writing", selectors=SUPPLEMENTS)
+        direct = loader.load_skill_resources(skill="manuscript-writing", selectors=SUPPLEMENTS)
         plan = api.build_plan(**self.args())
-        self.assertGreater(plan["total_unique_chars"], 12000)
-        self.assertTrue(all(s["chars"] <= 12000 for s in plan["stages"]))
+        self.assertEqual(plan["total_unique_chars"], direct.total_chars)
         ids = [r["path"] for s in plan["stages"] for r in s["resources"]]
         self.assertEqual(len(ids), len(set(ids)))
+        self.assertEqual({(ROOT / path).resolve() for path in ids}, {
+            (ROOT / "skills" / "manuscript-writing" / resource.relative_path).resolve()
+            for resource in direct.resources
+        })
 
     def test_plan_and_delivery_are_not_read_coverage(self):
         api = self.api()
@@ -98,6 +103,28 @@ class ResourceStageTests(unittest.TestCase):
             with self.assertRaises(api.ReceiptError):
                 api.check_coverage(**args, receipts=[receipt])
 
+    def test_historical_plan_receipts_still_cover_unchanged_resources(self):
+        api = self.api()
+        args = self.args()
+        plan = api.build_plan(**args)
+        historical = dict(plan, budget=12000)
+        historical.pop("plan_id")
+        old_plan_id = hashlib.sha256(json.dumps(historical, ensure_ascii=False, sort_keys=True,
+                                                separators=(",", ":")).encode("utf-8")).hexdigest()
+        receipts = []
+        for stage in plan["stages"]:
+            delivery = api.load_stage(**args, stage_id=stage["id"], receipts=receipts)
+            receipt = self.acknowledge(delivery)
+            receipt["plan_id"] = old_plan_id
+            receipt["source"] = {"skill": plan["skill"], "selectors": plan["selectors"],
+                                 "plugin_root": plan["plugin_root"]}
+            receipts.append(receipt)
+        self.assertEqual(api.check_coverage(**args, receipts=receipts)["status"], "ACKNOWLEDGED")
+        for receipt in receipts:
+            receipt.pop("schema")
+            receipt.pop("source")
+        self.assertEqual(api.check_coverage(**args, receipts=receipts)["status"], "ACKNOWLEDGED")
+
     def test_malformed_unknown_duplicate_and_unreferenced_receipts_fail_closed(self):
         api = self.api()
         receipt = self.acknowledge(api.load_stage(**self.args(), stage_id=0, receipts=[]))
@@ -119,8 +146,10 @@ class ResourceStageTests(unittest.TestCase):
             skill.mkdir(parents=True)
             (skill / "large.md").write_text("x" * 12001, encoding="utf-8")
             (skill / "manifest.yaml").write_text(json.dumps({"skill": "example", "always_load": ["large.md"]}), encoding="utf-8")
-            with self.assertRaises(loader.ResourceBudgetError):
-                api.build_plan(skill="example", selectors=[], context_id="x", plugin_root=root)
+            args = dict(skill="example", selectors=[], context_id="x", plugin_root=root)
+            delivery = api.load_stage(**args, stage_id=0, receipts=[])
+            self.assertEqual(delivery["chars"], 12001)
+            self.assertTrue(delivery["content"].endswith("x" * 12001))
 
     def test_actual_full_intro_and_collaboration_state_paths_have_coverage(self):
         api = self.api()
@@ -156,7 +185,7 @@ class ResourceStageTests(unittest.TestCase):
         cases = [
             (["--plan", "--context-id", "x", "--select", "conditional_loads.unknown"], "RESOLUTION_ERROR"),
             (["--stage", "1", "--context-id", "x", "--select", SUPPLEMENTS[0]], "READ_RECEIPT_INVALID"),
-            (["--select", SUPPLEMENTS[0], "--select", SUPPLEMENTS[1], "--select", SUPPLEMENTS[2]], "BUDGET_EXCEEDED"),
+            (["--select", SUPPLEMENTS[0], "--max-chars", "100"], "BUDGET_EXCEEDED"),
         ]
         for args, code in cases:
             with self.subTest(code=code):
@@ -240,9 +269,19 @@ class ResourceStageTests(unittest.TestCase):
         with self.assertRaises(api.ReceiptError):
             api.check_coverage(**args, receipts=legacy)
 
-    def test_cli_cannot_raise_stage_budget_or_mix_modes(self):
+    def test_cli_stage_respects_caller_budget_and_rejects_mixed_modes(self):
         command = [sys.executable, "-X", "utf8", str(ROOT / "scripts/load_skill_resources.py"), "--skill", "manuscript-writing"]
-        for args in (["--plan"], ["--plan", "--context-id", "x", "--max-chars", "20000"],
+        for budget in ("12000", "20000"):
+            with self.subTest(budget=budget):
+                result = subprocess.run(command + ["--stage", "0", "--context-id", "x", "--max-chars", budget],
+                                        capture_output=True, text=True, encoding="utf-8")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertGreater(json.loads(result.stdout)["chars"], 0)
+        small = subprocess.run(command + ["--plan", "--context-id", "x", "--max-chars", "10"],
+                               capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(small.returncode, 2)
+        self.assertIn("BUDGET_EXCEEDED", small.stderr)
+        for args in (["--plan"],
                      ["--stage", "0", "--plan", "--context-id", "x"], ["--context-id", "x"],
                      ["--plan", "--context-id", "x", "--receipts", "unused.json"]):
             with self.subTest(args=args):
@@ -262,8 +301,13 @@ class ResourceStageTests(unittest.TestCase):
             manifest = {"skill": "example", "always_load": ["core.md"],
                         "conditional_loads": {"large": ["first.md", "second.md"]}}
             (skill / "manifest.yaml").write_text(json.dumps(manifest), encoding="utf-8")
-            with self.assertRaisesRegex(loader.ResourceBudgetError, "indivisible stage conditional_loads.large"):
-                api.build_plan(skill="example", selectors=["conditional_loads.large"], context_id="x", plugin_root=root)
+            args = dict(skill="example", selectors=["conditional_loads.large"], context_id="x", plugin_root=root)
+            core = api.load_stage(**args, stage_id=0, receipts=[])
+            delivery = api.load_stage(**args, stage_id=1, receipts=[self.acknowledge(core)])
+            self.assertEqual(delivery["chars"], 12001)
+            self.assertEqual([r["chars"] for r in delivery["receipt_template"]["resources"]], [6000, 6001])
+            self.assertEqual(delivery["content"], "--- resource: skills/example/first.md ---\n" + "x" * 6000
+                             + "\n\n--- resource: skills/example/second.md ---\n" + "x" * 6001)
 
 
 if __name__ == "__main__":

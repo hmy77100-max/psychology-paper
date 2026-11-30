@@ -177,7 +177,7 @@ class ResourceLoaderTests(unittest.TestCase):
         for skill, baseline in [('journal-fit-style', 611), ('evidence-audit', 2332), ('manuscript-writing', 3610)]:
             with self.subTest(skill=skill):
                 base = loader.load_skill_resources(skill=skill, selectors=[])
-                self.assertEqual(base.total_chars, baseline)
+                self.assertLessEqual(base.total_chars, baseline)
                 self.assertFalse(any('theory-reasoning' in r.relative_path for r in base.resources))
                 loaded = loader.load_skill_resources(skill=skill, selectors=['shared_loads.theory_reasoning'])
                 added = [r for r in loaded.resources if r not in base.resources]

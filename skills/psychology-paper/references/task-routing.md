@@ -5,7 +5,7 @@
 | Diagnose manuscript or passage | `evidence-audit` | Read-only issues at requested risk threshold |
 | Recommend or assess journal | `journal-fit-style` | Manuscript profile, candidates, or confirmed journal profile |
 | Learn target-journal writing style | `journal-fit-style` | Official requirements separated from observed style |
-| Revise or translate approved text | `manuscript-writing` | TXT-ready candidate, never a file write |
+| Revise or translate a passage, including revisions prompted by reviewer comments | `manuscript-writing` | Editable candidate TXT for the passage under discussion |
 | Record approval or choose route | `psychology-paper` | Compact approved state or routing decision |
 | Verify a material source question during review | `evidence-audit` | Targeted lookup with provenance and access limits; reuse journal/profile context |
 | Compare database results, save a paper, recall a reading or find a Zotero highlight | `psychology-paper` | Use `conditional_loads.literature_library` on demand, including across projects. |

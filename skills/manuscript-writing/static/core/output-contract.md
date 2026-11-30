@@ -1,6 +1,6 @@
 # Output contract
 
-Use [the shared candidate format](../../../.shared/output/candidate-format.md). Keep the output copyable as TXT and preserve the required order for English editing, Chinese editing, or Chinese-to-English work.
+Use [the shared candidate format](../../../.shared/output/candidate-format.md) for the editable batch TXT and its language-specific headings.
 
 Place author questions, data checks, and unresolved terminology after the candidate in a separate note section. Never place internal labels, risk codes, or workflow instructions inside manuscript prose.
 
