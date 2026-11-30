@@ -570,7 +570,9 @@ class RevisionWorkflowTests(unittest.TestCase):
     def test_live_batch_does_not_create_another_copy_of_its_adoption_binding(self):
         self.unpositioned_candidate()
         revision.save_candidate(self.root, self.record)
-        result = revision.propose_decision(self.root, self.record, "APPROVE_CURRENT", "这段可以")
+        child = self.root / "child"
+        child.mkdir()
+        result = revision.propose_decision(child / "..", self.record, "APPROVE_CURRENT", "这段可以")
         self.assertEqual(result["errors"], [])
         self.assertNotIn("approval_binding", result["proposed_state"]["revision"]["units"][0])
         unit = revision.load_project(self.root)["revision"]["units"][0]

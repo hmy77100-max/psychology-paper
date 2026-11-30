@@ -514,6 +514,7 @@ def _candidate_input(root, record):
 
 
 def _candidate_unit(root, state, record):
+    root = Path(root).resolve()
     source = state["authoritative_manuscript"]
     if (resolve(state["project_root"], root) != root or resolve(source, root) != resolve(record["source"]["path"], root)
             or state["source_sha256"] != record["source"]["sha256"]):
