@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import NamedTuple, Sequence
 
 
-DEFAULT_MAX_CHARS = 12_000
+DEFAULT_MAX_CHARS = None
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 SKILL_NAME = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 
@@ -71,12 +71,12 @@ def _resolve_resources(
     *,
     skill: str,
     selectors: Sequence[str],
-    max_chars: int = DEFAULT_MAX_CHARS,
+    max_chars: int | None = DEFAULT_MAX_CHARS,
     plugin_root: Path | None = None,
 ) -> tuple[LoadResult, str, list[str]]:
     if not SKILL_NAME.fullmatch(skill):
         raise ResourceResolutionError(f"invalid skill name: {skill}")
-    if max_chars < 1:
+    if max_chars is not None and max_chars < 1:
         raise ResourceBudgetError(f"character budget must be positive: {max_chars}")
 
     root = (plugin_root or PLUGIN_ROOT).resolve()
@@ -142,7 +142,7 @@ def describe_resources(**kwargs) -> dict:
     records = []
     for resource in result.resources:
         cumulative += len(resource.content)
-        if cumulative > budget and first_overflow is None:
+        if budget is not None and cumulative > budget and first_overflow is None:
             first_overflow = resource.relative_path
         records.append({"path": resource.relative_path, "chars": len(resource.content),
                         "sha256": hashlib.sha256(resource.content.encode("utf-8")).hexdigest()})
@@ -154,7 +154,7 @@ def describe_resources(**kwargs) -> dict:
 def load_skill_resources(**kwargs) -> LoadResult:
     result, _, _ = _resolve_resources(**kwargs)
     budget = kwargs.get("max_chars", DEFAULT_MAX_CHARS)
-    if result.total_chars > budget:
+    if budget is not None and result.total_chars > budget:
         cumulative = 0
         first = ""
         for resource in result.resources:
@@ -164,8 +164,7 @@ def load_skill_resources(**kwargs) -> LoadResult:
                 break
         raise ResourceBudgetError(
             f"resource content requires {result.total_chars} characters; budget is {budget}; "
-            f"first overflow: {first}; use --describe for the complete plan; "
-            "stop this invocation, do not retry selectors or increase the budget"
+            f"first overflow: {first}; use --describe for the complete plan"
         )
     return result
 
@@ -189,7 +188,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--skill", required=True)
     parser.add_argument("--select", action="append", default=[])
-    parser.add_argument("--max-chars", type=int, default=DEFAULT_MAX_CHARS)
+    parser.add_argument("--max-chars", type=int, default=DEFAULT_MAX_CHARS,
+                        help="Optional instruction-body character limit per load or requested stage")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--describe", action="store_true")
     modes.add_argument("--list-selectors", action="store_true")
@@ -209,8 +209,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     staged = args.plan or args.stage is not None or args.check_coverage
-    if staged and (not args.context_id or args.max_chars != DEFAULT_MAX_CHARS):
-        parser.error("staged reads require --context-id and the unchanged default budget")
+    if staged and not args.context_id:
+        parser.error("staged reads require --context-id")
     if not staged and (args.context_id or args.receipts):
         parser.error("--context-id/--receipts require a staged mode")
     if args.plan and args.receipts:
@@ -219,7 +219,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     from resource_stages import loader as staged_loader
     try:
         if staged:
-            request = dict(skill=args.skill, selectors=args.select, context_id=args.context_id)
+            request = dict(skill=args.skill, selectors=args.select, context_id=args.context_id,
+                           max_chars=args.max_chars)
             if args.plan:
                 payload = build_plan(**request)
             else:

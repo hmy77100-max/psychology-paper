@@ -99,6 +99,14 @@ class WritingSafetyTests(unittest.TestCase):
         self.assertIn("Do not expose internal field names", text)
         self.assertIn("300 Chinese characters", text)
 
+    def test_candidate_handoff_registers_one_editable_txt_per_batch(self) -> None:
+        text = CANDIDATE_FORMAT.read_text(encoding="utf-8")
+        for phrase in ("candidate --save", "same TXT", "next batch", "侧边栏", "最后保存的文字"):
+            self.assertIn(phrase, text)
+        readme = (PLUGIN_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertNotIn("decision --save --intent APPROVE_CURRENT --version", readme)
+        self.assertNotIn("Before creating a new writing artifact, run `candidate_ids.py`", WRITING_SKILL.read_text(encoding="utf-8"))
+
     def test_literature_permission_is_reused_but_does_not_imply_adoption(self) -> None:
         text = WRITING_WORKFLOW.read_text(encoding="utf-8")
         self.assertIn("existing literature authorization", text)
@@ -115,6 +123,15 @@ class WritingSafetyTests(unittest.TestCase):
     def test_writing_skill_allocates_candidate_ids(self) -> None:
         text = WRITING_SKILL.read_text(encoding="utf-8")
         self.assertIn("candidate_ids.py", text)
+
+    def test_word_handoff_reuses_submission_layout_with_an_apa_fallback(self) -> None:
+        profile = (PLUGIN_ROOT / "skills/journal-fit-style/static/fragments/confirmed-journal.md").read_text(encoding="utf-8")
+        self.assertIn("manuscript layout or template", profile)
+        word = WRITING_SKILL.read_text(encoding="utf-8")
+        for phrase in ("write_merged_docx", "general-purpose Word", "just export",
+                       "If no layout was specified, use APA manuscript formatting", "exported copy in place"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, word)
 
 
 if __name__ == "__main__":

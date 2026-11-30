@@ -1,6 +1,6 @@
 # Candidate output format
 
-Use plain, copyable, TXT-ready sections in the order required by the task:
+From the first candidate, show the author all three plain TXT headings in this order, each with its content:
 
 ```text
 English edit: Original English → Revised English → Chinese Translation
@@ -8,14 +8,23 @@ Chinese edit: Original Chinese → Revised Chinese → Necessary Notes
 Chinese-to-English: Chinese Source → Revised English → Chinese Back-translation
 ```
 
-Keep author queries, data checks, and unresolved problems outside the revised body. Do not insert internal workflow labels into manuscript prose.
+Use the literal Chinese headings `中文原文 → 修改后中文 → 必要说明` and, for Chinese-to-English, `中文原文 → 修改后英文 → 中文回译`. Preserve the complete original logical unit even for a point edit. Keep units reviewable and length within scope. Expansion needs approval. In the notes (after the third part for translations), explain what changed and why. For an argument, check which inference needs evidence. Reuse verified passages or use the literature tool to find and read the source. Tie the claim to a short quotation and its page or section. Identify any gap that remains. Wording-only edits stay local.
 
-Do not expose internal field names, machine statuses, snake_case keys, or risk codes in user-facing output. Render them as brief natural-language labels and sentences; retain the machine fields only in project state and inter-module packets.
+For each batch in a PP project, run `scripts/revision_check.py candidate --save --project-root ROOT --record RECORD.json`. Minimal UTF-8 record (use the actual values):
 
-The original must include the complete selected logical unit, in its original order and wording; no ellipses, summaries or “see above”. Use 中文原文 → 修改后中文 → 必要说明 for Chinese edits. Explain substantive additions, removals and reordered reasoning; for translation modes place necessary queries after the required third part. Before delivery run the manuscript-writing candidate checker against the real source/extraction/artifact. Repair format failures before seeking approval. Mechanical checks do not establish scientific correctness.
+```json
+{
+  "mode": "chinese",
+  "source": {"path": "paper.docx", "sha256": "source digest"},
+  "extraction": {"path": "source.txt", "sha256": "text digest", "source_sha256": "source digest"},
+  "unit": {"id": "a1", "section": "abstract", "function": "report the outcome", "closure": "count and interpretation belong together", "spans": [[0, 100]]},
+  "batch_path": "10000-Introduction-p1-p2.txt",
+  "display_text": "中文原文\n…\n修改后中文\n…\n必要说明\n…"
+}
+```
 
-Match the candidate length to the requested scope. Do not materially expand it without approval. Split long work into argument-complete logical units, not physical paragraph breaks; never output an entire three-part manuscript at once. Even a point edit includes the full selected unit. Source comparison preserves the author's thinking and decision rights and cannot be dropped to save tokens.
+Use `chinese`, `english` or `chinese-to-english`. Verify the extraction once. Spans are ordered nonoverlapping half-open offsets in LF-normalized text; multiple spans join with two newlines. For an existing candidate TXT, supply its `artifact` path and sha256 instead of `display_text`. To revise the same batch, read the same TXT including sidebar edits and send the updated text with `expected_sha256` from that read. A stale read calls for reopening the file. Start the next batch in its own TXT. Resolve errors before delivery and check meaning and figures.
 
-Accept natural-language decisions. Fixed commands or candidate IDs may help internal tracking but must not be mandatory user syntax. Resolve clear references in context; ask only if materially ambiguous. Partial adoption is not full approval. Preserve the author's actual wording and distinguish local feedback from approved reusable style preferences.
+For edits prompted by a reviewer's comment, locate the cited passage in the manuscript under review. Identify the comment and the section, page or paragraph. Clarify the location if ambiguous. Present one argument unit at a time. Save its editable TXT and show all three parts in full in chat. Include the same rationale in both places (in 必要说明 for a Chinese edit, after the translation otherwise). Give the plain filename without a download link. For a proposed change to a reported result, construct name, or central argument, cite the evidence and its location, explain what to retain or replace and why, and leave the choice to the author. If evidence is missing, keep the choice open. Flag affected passages for later review. Acceptance applies to the current unit.
 
-A next-step preview may be included to set expectations, but keep it under 300 Chinese characters or an equivalently brief English passage. It previews the next agreed writing unit; it does not add analysis, repeat prior decisions, or expand the manuscript.
+For other candidate deliveries, link the TXT and keep any preview under 300 Chinese characters or similarly brief in English. On first delivery, say “你可以在侧边栏直接修改这份文件里的修改稿，合稿时会采用这里最后保存的文字。” At each handoff, briefly say what comes next and give one natural reply that fits the passage, such as “第二段留我的说法” or “继续看后两段”. Accept the author's own words. Do not expose internal field names or risk codes.

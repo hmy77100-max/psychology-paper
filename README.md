@@ -5,7 +5,7 @@ Psychology Paper（PP）是给心理学论文作者用的改稿插件，可以�
 ## 它能帮你做什么
 
 - **选刊与定位。** 结合你的研究设计、主要发现和目标期刊近期发表的同类文章，比较投稿方向，说明这篇稿子对该刊读者能多回答什么问题。
-- **审稿与中英文修改。** 对照方法和结果，找出论证跳步或结论写得过满的具体句子。你选定修改范围后，PP 给出完整原文和改写候选，方便你逐处取舍。改英文稿时还可以对照中文译文。
+- **审稿与中英文修改。** 对照方法和结果，找出论证跳步或结论写得过满的句子。每批交付一份可编辑的 TXT。你可以在侧边栏直接修改里面的修改稿，同一批继续用这份文件，下一批另开一份。你要求合稿时，PP 从指定各批的文件取回最后保存的修改稿，生成 Word 副本。
 - **查文献与找回原文。** 为稿里的一句话找依据，回到方法段核对研究实际用了哪一版量表。你可以把选中的文献和 PDF 留到下一篇稿子用，也可以从本机 Zotero 找回当时画的那句话。
 - **看数据还能回答什么。** 比如原稿只报告每个人的平均值，数据却保留了每次选择。PP 可以指出逐次记录还能回答什么、比较合适的方法，在你同意后复算原分析或试算候选模型。
 
@@ -17,7 +17,7 @@ Psychology Paper（PP）是给心理学论文作者用的改稿插件，可以�
 
 **Codex 最低建议使用配置 / Minimum recommended Codex configuration:** **GPT-5.6-Sol** (`gpt-5.6-sol`), **medium** reasoning effort（中等推理强度）. Claude Code has no evaluated model minimum yet.
 
-Early-stage research assistant. Current release: **0.7.0**. This release extends direct statistical analysis, literature search and the author's personal library. Previous releases remain available from the [release archive](https://github.com/hmy77100-max/psychology-paper/releases).
+Early-stage research assistant. Current release: **0.8.0**. This release adds editable revision batches, targeted revisions in response to reviewer comments, and author-requested Word delivery. Previous releases remain available from the [release archive](https://github.com/hmy77100-max/psychology-paper/releases).
 
 Psychology Paper supports evidence-calibrated psychology manuscript work in Codex and Claude Code. It diagnoses the task, learns the target journal's writing style, audits the manuscript against the study design, prepares bilingual revision candidates, and supports reproducible quantitative-analysis reconstruction. Authors can keep readings across manuscripts and look up highlights in local Zotero. The plugin does not modify source data or manuscript files.
 
@@ -96,7 +96,7 @@ The details command lists the installed skills without sending a prompt. Launch 
 
 ### Load a local copy for one session
 
-The repository contains a minimal Claude Code manifest at `.claude-plugin/plugin.json`. Claude Code uses the existing root `skills/` directory by default, sharing the five Skills, resource manifests and Python helpers with Codex. The wrapper adds no agents, hooks, permission presets or duplicated Skill tree. Codex-specific interface metadata stays in `.codex-plugin/plugin.json`. Both manifests declare version `0.7.0`.
+The repository contains a minimal Claude Code manifest at `.claude-plugin/plugin.json`. Claude Code uses the existing root `skills/` directory by default, sharing the five Skills, resource manifests and Python helpers with Codex. The wrapper adds no agents, hooks, permission presets or duplicated Skill tree. Codex-specific interface metadata stays in `.codex-plugin/plugin.json`. Both manifests declare version `0.8.0`.
 
 From the cloned repository root, use an installed Claude Code CLI for local manifest validation:
 
@@ -125,7 +125,7 @@ The wrapper follows the official [plugin manifest reference](https://code.claude
 
 Every implemented Skill loads internal rules through `scripts/load_skill_resources.py`. The caller selects logical Manifest groups; the loader resolves exact declared paths relative to its installed plugin root and includes only that Skill's `always_load` resources plus the selected groups.
 
-Runtime loading never enumerates directories, guesses similar filenames, or falls back to repository-wide search. Unknown selectors and invalid paths fail as bounded plugin-integrity errors. The default ceiling is 12,000 instruction-body characters per load; labels and JSON metadata are additional, so this is not a token limit or a bound on the serialized tool response. Build-time tests separately verify that every Manifest-declared resource exists.
+Runtime loading never enumerates directories, guesses similar filenames, or falls back to repository-wide search. Unknown selectors and invalid paths fail as bounded plugin-integrity errors. The loader returns the selected resources in full, with duplicate paths removed. `--describe` reports character counts for each instruction body and their sum. Callers can set an explicit limit with `--max-chars`. Build-time tests separately verify that every Manifest-declared resource exists.
 
 Example:
 
@@ -158,13 +158,14 @@ Introduction work prioritizes evidence supporting the research-question and hypo
 `scripts/revision_check.py` checks actual files, not caller-supplied success flags:
 
 ```powershell
-python -X utf8 scripts/revision_check.py candidate --project-root "C:\path\to\project" --record "candidate-record.json"
+python -X utf8 scripts/revision_check.py candidate --save --project-root "C:\path\to\project" --record "candidate-record.json"
 python -X utf8 scripts/revision_check.py preflight --project-root "C:\path\to\project"
 python -X utf8 scripts/revision_check.py stage --project-root "C:\path\to\project" --section introduction
-python -X utf8 scripts/revision_check.py decision --project-root "C:\path\to\project" --record "candidate-record.json" --intent APPROVE_CURRENT --author-response "Use this version"
 ```
 
-These are internal commands, not required author replies. Load `conditional_loads.revision_checks` through the manuscript-writing loader for the record contract and reuse it across unchanged units. Full-mode acceptance binds the standard project file, approved journal profile, actual source hash, author-confirmed framing and adopted counted baseline. After counted adoption, refresh the derived baseline before accepting another candidate. The checker returns proposed state; it never writes manuscript/state or judges scientific truth. Stage notes are planning advice, not a compulsory drafting sequence. Initialization/legacy structural validation alone does not mean full-revision readiness.
+These are internal commands, not required author replies. Load `conditional_loads.revision_checks` through the manuscript-writing loader for the record contract and reuse it across unchanged units. Full-mode acceptance binds the standard project file, approved journal profile, actual source hash, author-confirmed framing and adopted counted baseline. After counted adoption, refresh the derived baseline before accepting another candidate. By default, candidate checks and decision proposals are read-only. Stage notes are planning advice, not a compulsory drafting sequence. Initialization/legacy structural validation alone does not mean full-revision readiness.
+
+`candidate --save` registers the batch's source range, editable TXT path and revised-text heading. The author can revise the file in the sidebar. Further edits to the same batch use that file. When the author asks to assemble the final manuscript, `decision --save --intent AUTHORIZE_MERGE` records the scope and actual reply, and `decision --intent MERGE_CONFIRMED` reads the selected passages for export. A completed project preflight returns the TXT candidate as the next action.
 
 Task-scoped bilingual sync checks observed Chinese and English versions under standing authorization. It generates corresponding English candidates after an in-scope change; it is not a background watcher, automatic adoption or Word overwrite.
 
@@ -190,7 +191,7 @@ The router's `conditional_loads.collaboration` handles explicitly requested pers
 
 These additions require installing version 0.5.0; merging source alone does not refresh an existing installation. See [pre-release validation scope](docs/validation/writing-collaboration.md).
 
-Use the loader's `--list-selectors` for exact keys and `--describe` for complete per-resource costs, hashes and first overflow. For a multi-stage preparation, `--plan` deterministically separates core, task axes and requested conditional/shared groups without duplicate core output. Select all required groups, in preparation order; do not omit requirements to fit a load. Each stage stays within 12,000 instruction-body characters and contains whole resources; an oversized indivisible group fails for resource repair.
+Use the loader's `--list-selectors` for exact keys and `--describe` for per-resource counts and hashes. When an explicit limit is supplied, the description also identifies the first resource exceeding it. For an optional multi-stage read, `--plan` groups whole resources by core, task axes and selected conditional/shared groups without duplicate core output.
 
 Example of planning the three supplementary groups implicated in the capacity failure (include the applicable task/language/section axes when planning a whole writing task):
 

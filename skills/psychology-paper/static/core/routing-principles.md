@@ -3,8 +3,8 @@
 Interpret ordinary requests; choose one primary module:
 
 - journal fit/style → `journal-fit-style`
-- review or evidence conflict → `evidence-audit`
-- writing/translation candidates → `manuscript-writing`
+- assess a manuscript, reviewer comments or an evidence conflict → `evidence-audit`
+- write or translate candidates, including edits requested in response to reviewer comments → `manuscript-writing`
 - method review, calculation or verification → `analysis-adapter`
 - decisions, personal library or Zotero highlights → `psychology-paper`
 

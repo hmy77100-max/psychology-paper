@@ -19,17 +19,17 @@ Interpret ordinary requests without a command menu. Screening prioritizes blocke
 
 Paper/design selectors apply when reviewing manuscript evidence. A scope clarification or explanation of review tools uses core rules only; do not invent a paper type or ask for one just to answer that meta-question.
 
-For scientific review select `conditional_loads.methods_review` with the applicable design resources. Before delivering findings or reconciling a repeat review, load `conditional_loads.quality_review` once. Use focused loads for each stage and retain already loaded resources; do not combine every optional group or repeat all design/profile content for a quality check. Stay within the unchanged per-load budget.
+For scientific review select `conditional_loads.methods_review` with the applicable design resources. Before delivering findings or reconciling a repeat review, load `conditional_loads.quality_review` once. Use focused loads for each stage and retain already loaded resources; do not combine every optional group or repeat all design/profile content for a quality check.
 
 When evaluating contribution or obstacles for an existing target, select `conditional_loads.contribution_review`. When organizing substantive revision choices, select `conditional_loads.revision_options`. These are review responsibilities, not a new journal-positioning or editing route. Skip expansions outside the requested scope, including advice for issues-only requests.
 
-Do not open child resource paths directly, infer a similar path, or enumerate directories. Keep the default character budget and never load design checks that do not apply.
+Do not open child resource paths directly, infer a similar path, or enumerate directories. Never load design checks that do not apply.
 
-Use ordinary bounded loads for simple tasks; staging is not mandatory. For multiple preparation groups or uncertain capacity, use `--plan --context-id <fresh-read-context>` with the needed selectors; metadata is not a completed read. Read each `--stage <id>` fully, then record its receipt_template with `read_complete: true` and the actual `output_ref`. Pass the explicit JSON list through `--receipts <path>` and check `--check-coverage` before dependent delivery.
+Staging is optional. For staged reads, use `--plan --context-id <fresh-read-context>` with the needed selectors; metadata is not a completed read. Read each `--stage <id>` fully, then record its receipt_template with `read_complete: true` and the actual `output_ref`. Pass the explicit JSON list through `--receipts <path>` and check `--check-coverage` before dependent delivery.
 
 Reuse valid receipts for unchanged resources across modules in the same read context; keep the planned selectors for each stage. Start fresh after context loss or changed resources. Never attest truncated output, infer a read from tool success, or treat a receipt as understanding or scientific verification. No per-paragraph receipt cycle or author approval is needed.
 
-Stop a failed invocation. Correct exact ARGUMENT_ERROR/RESOLUTION_ERROR defects; do not guess selectors. BUDGET_EXCEEDED permits planning the same necessary groups, not raising the budget or omitting/truncating rules. An oversized whole stage needs resource repair. For READ_RECEIPT_INVALID, inspect the stale/missing record and complete the required reads or replan.
+Stop a failed invocation. Correct exact ARGUMENT_ERROR/RESOLUTION_ERROR defects; do not guess selectors. For READ_RECEIPT_INVALID, inspect the stale/missing record and complete the required reads or replan.
 
 ## Full-review duties
 

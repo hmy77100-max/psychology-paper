@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.0 — 2026-11-30
+
+- Deliver each revision batch as one editable TXT file. Further edits to the same batch use the same file. At the author's request, the merge command reads the latest revised passages and writes them to a copy of the source Word document. Authors can keep the original wording elsewhere.
+- Route reviewer comments to the specific passage under discussion. Show the original, revision and translation together, with the evidence and choices behind substantive changes.
+- Reuse the recorded journal layout for Word delivery. Apply the APA manuscript-format fallback to the exported copy when the project has no agreed layout.
+- Focus local and bilingual edits on the selected resources. The resource loader can return a complete selection above 12,000 characters in one call. Deduplication, character counts, optional staged reads and caller-selected limits remain available.
+
 ## 0.7.0 — 2026-11-22
 
 - Search five public literature sources through one on-demand entry. Compare duplicate and related records while preserving their sources and versions.

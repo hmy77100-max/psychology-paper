@@ -11,7 +11,7 @@ Use this skill when the user needs journal direction, fit assessment, or journal
 
 Resolve the [resource loader](../../scripts/load_skill_resources.py) relative to this entry file and run it with `--skill journal-fit-style`. The loader includes `always_load` automatically. Add exactly one applicable `axes.journal_status.*` selector and one `axes.depth.*` selector. Add an `axes.output.*` or `shared_loads.*` selector only when the requested deliverable requires it.
 
-Do not open child resource paths directly, infer a similar path, or enumerate directories. A loader error is a plugin-integrity failure; stop this plugin invocation and report the bounded error. Keep the default character budget and never load all journal-status or depth branches.
+Do not open child resource paths directly, infer a similar path, or enumerate directories. A loader error is a plugin-integrity failure; stop this plugin invocation and report the bounded error. Never load all journal-status or depth branches.
 
 ## Route by journal status
 

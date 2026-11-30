@@ -11,6 +11,41 @@ import load_skill_resources as loader
 
 
 class OptimizationResourceTests(unittest.TestCase):
+    def test_reviewer_discussion_bundle_loads_in_one_call_and_polish_stays_narrow(self):
+        skill = "manuscript-writing"
+        local = ["axes.task.local-edit", "axes.language.english", "axes.section.discussion",
+                 "shared_loads.candidate_format"]
+        theory = "shared_loads.theory_reasoning"
+        focused = loader.load_skill_resources(skill=skill, selectors=local)
+        combined = loader.load_skill_resources(skill=skill, selectors=[*local, theory])
+        self.assertEqual(combined.resources[:-1], focused.resources)
+        self.assertEqual(Path(combined.resources[-1].relative_path).name, "theory-reasoning.md")
+        self.assertFalse(any(Path(r.relative_path).name in
+                             {"theory-reasoning.md", "literature-support.md", "external-evidence.md"}
+                             for r in focused.resources))
+        repeated = loader.load_skill_resources(skill=skill, selectors=[*local, theory, theory])
+        self.assertEqual(repeated.resources, combined.resources)
+        self.assertEqual(repeated.total_chars, sum(len(r.content) for r in combined.resources))
+
+    def test_reviewer_comment_routes_to_a_full_inline_unit_and_an_editable_txt(self):
+        def loaded(skill, selectors):
+            result = loader.load_skill_resources(skill=skill, selectors=selectors)
+            return "\n".join(resource.content for resource in result.resources)
+
+        routes = loaded("psychology-paper", ["conditional_loads.ambiguous_route"])
+        self.assertRegex(routes, r"(?im)^\|[^\n|]*reviewer comments[^\n|]*\| `manuscript-writing`")
+        for language in ("english", "chinese", "chinese-to-english"):
+            with self.subTest(language=language):
+                candidate = loaded("manuscript-writing", [
+                    "axes.task.local-edit", f"axes.language.{language}",
+                    "axes.section.discussion", "shared_loads.candidate_format",
+                ])
+                for cue in ("reviewer's comment", "one argument unit at a time",
+                            "reported result, construct name, or central argument",
+                            "all three parts in full in chat", "plain filename without a download link",
+                            "candidate --save"):
+                    self.assertIn(cue, candidate)
+
     def test_keywords_and_focused_workflow_resources_exist_and_fit(self):
         cases = [
             ("manuscript-writing", ["axes.task.full-manuscript", "axes.language.chinese", "axes.section.keywords", "shared_loads.candidate_format"]),
@@ -23,13 +58,14 @@ class OptimizationResourceTests(unittest.TestCase):
                 result = loader.load_skill_resources(skill=skill, selectors=selectors)
                 self.assertLessEqual(result.total_chars, 12000)
 
-    def test_describe_reports_full_total_first_overflow_and_hashes(self):
+    def test_describe_reports_full_total_and_hashes_without_a_default_budget(self):
         plan = loader.describe_resources(skill="evidence-audit", selectors=[
             "axes.paper_type.empirical", "axes.design_tags.survey", "axes.scope.change-impact", "axes.scope.local",
             "axes.risk_threshold.all", "conditional_loads.external_evidence", "conditional_loads.revision_options",
             "conditional_loads.quality_review"])
         self.assertGreater(plan["total_chars"], 12000)
-        self.assertTrue(plan["first_overflow"])
+        self.assertIsNone(plan["budget"])
+        self.assertIsNone(plan["first_overflow"])
         self.assertEqual(len(plan["manifest_sha256"]), 64)
         self.assertEqual(plan["total_chars"], sum(x["chars"] for x in plan["resources"]))
 

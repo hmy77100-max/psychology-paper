@@ -12,4 +12,4 @@ Place necessary boundaries where readers need them; no location or sentence quot
 
 Persist reusable user-specific style only with explicit approval through conditional_loads.confirmed_style_delta. One-off wording instructions remain local.
 
-Return the candidate and stop for approval. Stage 1A cannot apply it to the manuscript.
+Deliver the batch TXT. Follow the author's next request.

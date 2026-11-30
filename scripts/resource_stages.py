@@ -21,7 +21,7 @@ def _digest(value: object) -> str:
                                      separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
-def _prepare(*, skill, selectors, context_id, plugin_root=None):
+def _prepare(*, skill, selectors, context_id, plugin_root=None, max_chars=None):
     if not isinstance(context_id, str) or not context_id.strip():
         raise ReceiptError("a nonempty current context_id is required")
     root = (plugin_root or loader.PLUGIN_ROOT).resolve()
@@ -29,7 +29,7 @@ def _prepare(*, skill, selectors, context_id, plugin_root=None):
     # Resolve all requested groups before returning any body or plan. This also
     # enforces manifest identity, declared paths, existence and root containment.
     union, manifest_hash, _ = loader._resolve_resources(
-        skill=skill, selectors=selectors, plugin_root=root)
+        skill=skill, selectors=selectors, plugin_root=root, max_chars=max_chars)
 
     axes = [s for s in selectors if s.startswith("axes.")]
     groups = [("core", [])]
@@ -58,10 +58,10 @@ def _prepare(*, skill, selectors, context_id, plugin_root=None):
         if not records:
             continue
         chars = sum(r["chars"] for r in records)
-        if chars > loader.DEFAULT_MAX_CHARS:
+        if max_chars is not None and chars > max_chars:
             raise loader.ResourceBudgetError(
                 f"indivisible stage {name} requires {chars} characters; "
-                f"budget is {loader.DEFAULT_MAX_CHARS}; repair the resource group, do not slice it")
+                f"budget is {max_chars}")
         stages.append({"id": len(stages), "name": name, "selectors": selected,
                        "resources": records, "chars": chars})
 
@@ -72,9 +72,11 @@ def _prepare(*, skill, selectors, context_id, plugin_root=None):
         raise loader.ResourceResolutionError("resources changed while planning; stop")
     plan = {"schema": "resource-stage-plan-v1", "plugin_root": str(root),
             "skill": skill, "context_id": context_id, "selectors": selectors,
-            "manifest_sha256": manifest_hash, "budget": loader.DEFAULT_MAX_CHARS,
+            "manifest_sha256": manifest_hash, "budget": max_chars,
             "stages": stages, "total_unique_chars": sum(s["chars"] for s in stages)}
-    plan["plan_id"] = _digest(plan)
+    # v1 receipts identify the material read. Preserve their original digest
+    # across budget changes when the context, resources and stages are identical.
+    plan["plan_id"] = _digest({**plan, "budget": 12_000})
     return plan, bodies
 
 
