@@ -116,6 +116,16 @@ class RevisionWorkflowTests(unittest.TestCase):
         self.assertNotEqual(alias, alias.resolve())
         self.assertEqual(revision.preflight(alias), [])
 
+    def test_editable_txt_accepts_an_equivalent_project_root(self):
+        child = self.root / "sub"
+        child.mkdir()
+        self.assertEqual(revision._batch_path(child / "..", "draft.txt"),
+                         (self.root / "draft.txt").resolve())
+        with self.assertRaises(ValueError):
+            revision._batch_path(self.root, "sub/../draft.txt")
+        with self.assertRaises(ValueError):
+            revision._batch_path(self.root, ".psychology-paper/draft.txt")
+
     def test_unknown_scope_unconfirmed_framing_and_unapproved_profile_block(self):
         for field in ("scope", "framing", "profile"):
             with self.subTest(field=field):
@@ -772,7 +782,7 @@ class RevisionWorkflowTests(unittest.TestCase):
         self.assertFalse(output.exists())
         response = self.run_cli("decision", "--intent", "MERGE_CONFIRMED")
         self.assertEqual(response.returncode, 0, response.stdout + response.stderr)
-        self.assertEqual(Path(json.loads(response.stdout)["output"]), output)
+        self.assertTrue(Path(json.loads(response.stdout)["output"]).samefile(output))
         w = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
         with ZipFile(source) as before, ZipFile(output) as after:
             self.assertIsNone(after.testzip())
@@ -1027,7 +1037,7 @@ class RevisionWorkflowTests(unittest.TestCase):
 
         published = self.run_cli("decision", "--intent", "MERGE_CONFIRMED")
         self.assertEqual(published.returncode, 0, published.stdout + published.stderr)
-        self.assertEqual(json.loads(published.stdout)["output"], str(target))
+        self.assertTrue(Path(json.loads(published.stdout)["output"]).samefile(target))
         self.assertEqual(target.read_bytes(), "第一段定稿。".encode("utf-8"))
 
         target.write_bytes(b"existing author edits")

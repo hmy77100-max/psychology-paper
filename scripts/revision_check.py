@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 import tempfile
 from collections import defaultdict
@@ -530,11 +531,26 @@ def _candidate_unit(root, state, record):
 
 
 def _batch_path(root, raw):
+    root = Path(root).resolve()
     path = resolve(raw, root)
+    requested = root / raw
     if (not path.is_relative_to(root) or path.is_relative_to(root / ".psychology-paper")
-            or path.suffix.lower() != ".txt" or (root / raw).absolute() != path):
+            or path.suffix.lower() != ".txt" or ".." in requested.parts):
         raise ValueError("Choose an ordinary project TXT for this editable batch")
-    return path
+    # Windows may spell the same directory with either its long or 8.3 name.
+    # Walk the supplied path to the actual root, rejecting redirecting links.
+    root_stat = root.stat()
+    for part in (requested, *requested.parents):
+        try:
+            info = part.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or (os.name == "nt" and
+                getattr(info, "st_reparse_tag", 0) == stat.IO_REPARSE_TAG_MOUNT_POINT):
+            break
+        if os.path.samestat(info, root_stat):
+            return path
+    raise ValueError("Choose an ordinary project TXT for this editable batch")
 
 
 def _live_candidate_parts(root, unit):
