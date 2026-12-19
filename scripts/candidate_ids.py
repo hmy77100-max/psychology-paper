@@ -1,12 +1,26 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+from pathlib import Path
 import re
 import sys
 
 
 CANDIDATE_ID = re.compile(r"^[0-9]{5}$")
+
+
+def numbered_txts(root: Path) -> list[tuple[str, Path]]:
+    """Reserve every five-digit TXT prefix, including unrelated local files."""
+    return [(match[1], entry) for entry in sorted(root.iterdir())
+            if entry.suffix.lower() == ".txt" and (match := re.match(r"^([0-9]{5})(?![0-9])", entry.name))]
+
+
+def standalone_suffix(identity: list) -> str:
+    """Stable name shared by standalone delivery and subsequent project intake."""
+    key = hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()[:16]
+    return f"-candidate-{key}.txt"
 
 
 def _validated_ids(values: list[str]) -> set[str]:

@@ -7,6 +7,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import load_skill_resources as loader
+import resource_stages
 
 
 class WritingCollaborationTests(unittest.TestCase):
@@ -53,7 +54,7 @@ class WritingCollaborationTests(unittest.TestCase):
             default = loader.load_skill_resources(skill=skill, selectors=[])
             self.assertFalse(any(selector.replace("_", "-") in r.relative_path for r in default.resources))
 
-    def test_all_diagnostic_writing_routes_fit_default_budget(self):
+    def test_all_diagnostic_writing_routes_keep_diagnostics_and_fit_in_bounded_stages(self):
         manifest = json.loads((ROOT / "skills/manuscript-writing/manifest.yaml").read_text(encoding="utf-8"))
         self.assertIn("prose_diagnostics", manifest["conditional_loads"])
         for task in manifest["axes"]["task"]:
@@ -61,7 +62,14 @@ class WritingCollaborationTests(unittest.TestCase):
                 for section in manifest["axes"]["section"]:
                     selectors = [f"axes.task.{task}", f"axes.language.{language}", f"axes.section.{section}", "shared_loads.candidate_format", "conditional_loads.prose_diagnostics"]
                     with self.subTest(selectors=selectors):
-                        self.assertLessEqual(loader.load_skill_resources(skill="manuscript-writing", selectors=selectors).total_chars, 12000)
+                        args = dict(skill="manuscript-writing", selectors=selectors)
+                        direct = loader.load_skill_resources(**args)
+                        self.assertIn("references/prose-diagnostics.md", [r.relative_path for r in direct.resources])
+                        if task in ("confirmed-polish", "translation"):
+                            self.assertLessEqual(direct.total_chars, 12000)
+                        else:
+                            plan = resource_stages.build_plan(**args, context_id="diagnostics", max_chars=12000)
+                            self.assertEqual(plan["total_unique_chars"], direct.total_chars)
 
     def test_collaboration_and_authorization_fit_together(self):
         self.selected("psychology-paper", "collaboration")

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.0 — 2026-12-19
+
+- Compare original and revised citations. Flag removed sources for review and place suggested citations beside the claims they support. Authors decide which evidence to retain.
+- Check the argument and its sources on ordinary revision requests. Offer optional language polishing after the author confirms the content. Explicit spelling, punctuation and translation requests keep their narrow scope.
+- Write the checked candidate directly to the editable TXT. Link existing local batches to a full manuscript project so the author’s latest edits remain available for the final merge.
+- Separate manuscript context from public literature queries. A managed host can pass search and open events to PP for a second check of omitted papers. Ordinary installations only check records supplied to PP.
+
 ## 0.8.0 — 2026-11-30
 
 - Deliver each revision batch as one editable TXT file. Further edits to the same batch use the same file. At the author's request, the merge command reads the latest revised passages and writes them to a copy of the source Word document. Authors can keep the original wording elsewhere.
