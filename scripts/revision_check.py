@@ -1106,6 +1106,7 @@ def _active_text(root, state, unit, base):
 
 def _save_live_decision(root, record, intent, response):
     """A decision follows an existing passage, without freezing or copying its text."""
+    root = Path(root).resolve()
     if not isinstance(response, str) or not response.strip():
         raise ValueError("The author's actual response is required")
     choices = record.get("decisions") if intent == "BATCH" else [{"intent": intent, "record": record}]
@@ -1180,6 +1181,7 @@ def _save_live_decision(root, record, intent, response):
 
 def read_adopted(root, unit_id):
     """Read the committed selection and recover its text from the verified review artifact."""
+    root = Path(root).resolve()
     state = load_project(root)
     flow = state["revision"]
     matches = [unit for unit in flow["units"] if unit["id"] == unit_id]

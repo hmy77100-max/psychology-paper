@@ -446,6 +446,20 @@ class RevisionWorkflowTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             revision._batch_path(self.root, ".psychology-paper/draft.txt")
 
+    def test_live_choice_uses_same_project_for_equivalent_root_on_save_and_read(self):
+        self.inline_candidate()
+        saved = revision.save_candidate(self.root, self.record)
+        choice = {"unit": saved["unit"], "artifact": {"path": saved["path"], "sha256": saved["sha256"]}}
+        child = self.root / "sub"
+        child.mkdir()
+        alias = child / ".."
+        with self.subTest("save"):
+            revision._save_live_decision(alias, choice, "APPROVE_CURRENT", "保留这段")
+            self.assertEqual(revision.read_adopted(self.root.resolve(), saved["unit"])["text"], "合并后的候选。")
+        with self.subTest("read"):
+            revision._save_live_decision(self.root.resolve(), choice, "APPROVE_CURRENT", "保留这段")
+            self.assertEqual(revision.read_adopted(alias, saved["unit"])["text"], "合并后的候选。")
+
     def test_unknown_scope_unconfirmed_framing_and_unapproved_profile_block(self):
         for field in ("scope", "framing", "profile"):
             with self.subTest(field=field):
