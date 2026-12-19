@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from zipfile import ZipFile
 
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
@@ -42,7 +43,148 @@ def write_frontmatter(path: Path, state: dict[str, object], body: str) -> None:
     )
 
 
+def local_candidate(root, number, source, spans, original):
+    # Reproduce the already-issued filename independently of the importer.
+    identity = (["source_text", original] if source is None else
+                [os.path.normcase(str(source.resolve())), hashlib.sha256(source.read_bytes()).hexdigest(), spans])
+    key = hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()[:16]
+    path = root / f"{number}-candidate-{key}.txt"
+    path.write_text(f"中文原文\n{original}\n修改后中文\n作者已编辑。\n必要说明\n保持原意。", encoding="utf-8")
+    return path
+
+
 class ProjectToolTests(unittest.TestCase):
+    def test_init_keeps_only_explicit_choices_matching_verified_local_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "paper.txt"
+            source.write_text("A\nB\nC", encoding="utf8")
+            records = []
+            for i, text in enumerate("ABC"):
+                f = local_candidate(root, str(10000+i), source, [[2*i, 2*i+1]], text)
+                records.append({"source": "user", "path": f.name, "sha256": hashlib.sha256(f.read_bytes()).hexdigest(),
+                                "author_response": "这句可以", "status": "APPROVED"})
+            records[1]["sha256"] = "0" * 64
+            records[2].pop("author_response")
+            (root / "choices.json").write_text(json.dumps(records), encoding="utf8")
+            state, errors = self.create_project(root, source, "--decisions", str(root / "choices.json"))
+            units = state["revision"]["units"]
+            self.assertEqual([u["status"] for u in units], ["APPROVED", "PENDING", "PENDING"])
+            self.assertEqual(units[0]["author_response"], "这句可以")
+            self.assertNotIn("作者已编辑", json.dumps(state, ensure_ascii=False))
+            self.assertIn("10001", errors)
+            self.assertIn("10002", errors)
+
+    def create_project(self, root, source, *extra):
+        before = {p.name: p.read_bytes() for p in root.iterdir() if p.is_file()}
+        result = run_script(INIT, "--project-root", str(root), "--manuscript", str(source),
+                            "--confirm-create", *extra)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual({p.name: p.read_bytes() for p in root.iterdir() if p.is_file()}, before)
+        state, _ = read_frontmatter(root / ".psychology-paper" / "PROJECT.md")
+        self.assertEqual(state["approved_decisions"], [])
+        self.assertEqual(state["revision"]["content_revision"], 0)
+        return state, result.stderr
+
+    def test_init_recovers_only_exact_local_batches_and_reserves_numbered_txts(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            source = root / "稿件.md"
+            source.write_bytes("同文\r\n甲\r\n同文\r\n乙\r\n丙\r\n丁".encode("utf-8-sig"))
+            first = local_candidate(root, "10000", source, [[5, 7]], "同文")
+            second = local_candidate(root, "10001", source, [[3, 4], [8, 9]], "甲\n\n乙")
+            third = local_candidate(root, "10002", source, [[10, 13]], "丙\n丁")
+            (root / "10003-其他.TXT").write_text("资料", encoding="utf-8")
+            (root / "100040.txt").write_text("资料", encoding="utf-8")
+            state, warnings = self.create_project(root, source)
+            self.assertFalse(warnings)
+            self.assertNotIn("mode", state)
+            self.assertEqual(state["issued_candidate_ids"], ["10000", "10001", "10002", "10003"])
+            units = state["revision"]["units"]
+            spans = {first.stem: [[5, 7]], second.stem: [[3, 4], [8, 9]], third.stem: [[10, 13]]}
+            self.assertEqual({u["id"]: u["spans"] for u in units}, spans)
+            for unit in units:
+                self.assertEqual(unit["section"], "local")
+                self.assertTrue(unit["inherited_local"])
+                self.assertTrue(unit["function"] and unit["closure"])
+                self.assertEqual(unit["status"], "PENDING")
+                self.assertEqual(unit["candidate_location"],
+                                 {"path": unit["id"] + ".txt", "heading": "修改后中文"})
+            layout = state["revision"]["merge_base"]
+            self.assertEqual(layout["unit_spans"], spans)
+            self.assertEqual(layout["sha256"], state["source_sha256"])
+            self.assertEqual(layout["source_sha256"], state["source_sha256"])
+            self.assertEqual(layout["scope"], "whole")
+            self.assertEqual(run_script(VALIDATE, "--project-root", str(root)).returncode, 0)
+
+    def test_init_leaves_conflicts_pasted_and_changed_sources_unbound(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            source = root / "稿件.txt"
+            other = root / "同文另稿.txt"
+            source.write_bytes(b"ABC")
+            stale = local_candidate(root, "10000", source, [[0, 1]], "A")
+            source.write_bytes(b"ABCD")
+            other.write_bytes(source.read_bytes())
+            unbound = [stale, local_candidate(root, "10001", other, [[0, 1]], "A"),
+                       local_candidate(root, "10002", None, None, "B"),
+                       local_candidate(root, "10003", source, [[1, 3]], "BC"),
+                       local_candidate(root, "10004", source, [[2, 3]], "C"),
+                       local_candidate(root, "10005", source, [[0, 1]], "D"),
+                       local_candidate(root, "10006", source, [[3, 4]], "D")]
+            (root / "10006-other.txt").write_bytes(b"mine")
+            state, warnings = self.create_project(root, source, "--mode", "local-edit")
+            self.assertEqual(state["mode"], "local-edit")
+            self.assertEqual(state["issued_candidate_ids"], [p.name[:5] for p in unbound])
+            self.assertEqual(state["revision"]["units"], [])
+            for path in unbound:
+                self.assertIn(path.name, warnings)
+            for reason in ("pasted", "overlap", "number", "source"):
+                self.assertIn(reason, warnings.lower())
+
+    def test_init_recovers_stripped_edges_only_when_the_original_key_proves_the_offsets(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            source = root / "draft.txt"
+            source.write_bytes(b"  A\nKEEP\nB \n")
+            spans = [[0, 3], [9, 12]]
+            inherited = local_candidate(root, "10000", source, spans, "A\n\nB")
+            forged = local_candidate(root, "10001", source, [[2, 4]], "B")
+            state, warnings = self.create_project(root, source)
+            self.assertEqual(state["revision"]["merge_base"]["unit_spans"], {inherited.stem: spans})
+            self.assertIn(forged.name, warnings)
+            self.assertNotIn(inherited.name, warnings)
+
+    def test_init_checks_complete_word_extraction_before_recovering_batches(self):
+        for case in ("explicit", "conventional", "partial", "missing", "external"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as raw:
+                root = Path(raw) / "work"
+                root.mkdir()
+                source = root / "投稿.docx"
+                with ZipFile(source, "w") as package:
+                    package.writestr("word/document.xml",
+                        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                        '<w:body><w:p><w:r><w:t>甲</w:t></w:r></w:p><w:p><w:r><w:t>乙</w:t></w:r></w:p>'
+                        '<w:p><w:r><w:t>丙</w:t></w:r></w:p></w:body></w:document>')
+                candidate = local_candidate(root, "10000", source, [[0, 1], [2, 3]], "甲\n\n乙")
+                extract = (root.parent if case == "external" else root) / (
+                    "投稿_核对文本.txt" if case == "conventional" else "全文.txt")
+                if case != "missing":
+                    extract.write_text("甲\n乙" if case == "partial" else "甲\n乙\n丙", encoding="utf-8")
+                args = [] if case in {"missing", "conventional"} else ["--extraction", str(extract)]
+                state, warnings = self.create_project(root, source, *args)
+                self.assertEqual(state["issued_candidate_ids"], ["10000"])
+                flow = state["revision"]
+                if case in {"partial", "missing", "external"}:
+                    self.assertFalse(flow["units"])
+                    self.assertNotIn("merge_base", flow)
+                    self.assertIn(candidate.name, warnings)
+                    self.assertIn("--extraction", warnings)
+                else:
+                    self.assertEqual(flow["merge_base"]["sha256"], hashlib.sha256(extract.read_bytes()).hexdigest())
+                    self.assertEqual(flow["merge_base"]["unit_spans"], {candidate.stem: [[0, 1], [2, 3]]})
+                    self.assertEqual(flow["units"][0]["candidate_location"]["path"], candidate.name)
+
     def test_init_requires_explicit_confirmation(self) -> None:
         with tempfile.TemporaryDirectory(prefix="心理学项目-") as raw:
             root = Path(raw)

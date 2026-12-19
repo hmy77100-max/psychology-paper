@@ -27,6 +27,29 @@ def referenced_paths(value: object) -> list[str]:
 
 
 class PluginStructureTests(unittest.TestCase):
+    def test_writing_discovery_covers_pasted_paragraphs_without_a_project(self) -> None:
+        folder = PLUGIN_ROOT / "skills" / "manuscript-writing"
+        front, body = (folder / "SKILL.md").read_text(encoding="utf-8").split("---\n")[1:3]
+        brief = re.search(r"^description: (.+)$", front, re.MULTILINE).group(1)
+        # Discovery happens before the body is read. Keep the common intent first.
+        self.assertRegex(brief[:80], r"改.{0,10}论文.{0,6}段落")
+        self.assertRegex(brief[:110].lower(), r"revis\w*.*paragraph")
+        self.assertIn("pasted", brief.lower())
+        self.assertIn("read-only", brief.lower())
+        self.assertNotIn("after the task scope, authoritative source, and evidence ceiling are known", body)
+        self.assertIn("axes.task.local-edit", body)
+        self.assertIn("axes.task.confirmed-polish", body)
+        self.assertIn("source_text", body)
+
+    def test_discovery_metadata_preserves_implicit_and_explicit_entry(self) -> None:
+        interface = (PLUGIN_ROOT / "skills/manuscript-writing/agents/openai.yaml").read_text(encoding="utf-8")
+        self.assertIn("allow_implicit_invocation: true", interface)
+        self.assertIn("$manuscript-writing", interface)
+        self.assertRegex(interface, r"short_description: .*paragraph")
+        readme = (PLUGIN_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("codex --disable omit_skill_descriptions", readme)
+        self.assertIn("codex features list", readme)
+
     def test_claude_wrapper_reuses_the_same_skill_tree_with_minimal_metadata(self) -> None:
         manifest = json.loads(
             (PLUGIN_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8")
@@ -70,7 +93,7 @@ class PluginStructureTests(unittest.TestCase):
         manifest_path = PLUGIN_ROOT / ".codex-plugin" / "plugin.json"
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         self.assertEqual(manifest["name"], "psychology-paper")
-        self.assertEqual(manifest["version"], "0.8.0")
+        self.assertEqual(manifest["version"], "0.9.0")
         self.assertEqual(manifest["skills"], "./skills/")
         self.assertNotIn("apps", manifest)
         self.assertNotIn("mcpServers", manifest)

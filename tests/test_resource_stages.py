@@ -29,6 +29,34 @@ class ResourceStageTests(unittest.TestCase):
         receipt.update(read_complete=True, output_ref="test-output-" + str(delivery["stage_id"]))
         return receipt
 
+    def test_language_entry_only_after_direct_read_or_completed_coverage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            def call(*args, code=0):
+                result = subprocess.run([sys.executable, "-X", "utf8", str(Path(loader.__file__)),
+                    "--skill", "manuscript-writing", "--select", "axes.task.translation",
+                    "--language-only-request", "只翻译。", *args], cwd=directory,
+                    capture_output=True, text=True, encoding="utf-8")
+                self.assertEqual(result.returncode, code, result.stderr)
+                return result.stdout
+
+            key = json.loads(call().splitlines()[-1])["language_entry"]
+            context = ["--context-id", "a"]
+            for mode in ("--describe", "--list-selectors"):
+                self.assertNotIn('"language_entry":', call(mode))
+            plan = json.loads(call(*context, "--plan"))
+            self.assertNotIn("language_entry", plan)
+            self.assertNotIn("language_entry", json.loads(call(*context, "--check-coverage", code=1)))
+            receipts = []
+            path = Path(directory) / "read.json"
+            for stage in plan["stages"]:
+                path.write_text(json.dumps(receipts), encoding="utf-8")
+                delivery = json.loads(call(*context, "--stage", str(len(receipts)), "--receipts", str(path)))
+                self.assertNotIn("language_entry", delivery)
+                receipts.append(self.acknowledge(delivery))
+            path.write_text(json.dumps(receipts), encoding="utf-8")
+            final = json.loads(call(*context, "--check-coverage", "--receipts", str(path)))
+            self.assertEqual(final["language_entry"], key)
+
     def test_historical_exact_size_bundle_is_complete_in_one_call_or_in_stages(self):
         api = self.api()
         with tempfile.TemporaryDirectory() as raw:
@@ -67,6 +95,50 @@ class ResourceStageTests(unittest.TestCase):
             (ROOT / "skills" / "manuscript-writing" / resource.relative_path).resolve()
             for resource in direct.resources
         })
+
+    def test_full_literature_is_in_task_context_once_even_with_explicit_literature(self):
+        api = self.api()
+        axes = ["axes.task.local-edit", "axes.section.introduction", "axes.language.chinese"]
+        for selectors in (axes[:1], axes, ["conditional_loads.literature_support", *axes, "shared_loads.candidate_format"]):
+            args = dict(skill="manuscript-writing", selectors=selectors)
+            direct = loader.load_skill_resources(**args)
+            info = loader.describe_resources(**args)
+            self.assertFalse(any(k.startswith("task_loads") for k in info["valid_selectors"]))
+            self.assertIn("axes.task.confirmed-polish", info["valid_selectors"])
+            self.assertEqual(info["total_chars"], direct.total_chars)
+            plan = api.build_plan(**args, context_id="argument-test")
+            self.assertEqual(plan["total_unique_chars"], direct.total_chars)
+            for filename in ("paragraph-logic.md", "literature-support.md", "external-evidence.md", "evidence-note.md"):
+                locations = [s["name"] for s in plan["stages"] for r in s["resources"]
+                             if Path(r["path"]).name == filename]
+                self.assertEqual(locations, ["task-context"])
+            self.assertEqual({r["sha256"] for s in plan["stages"] for r in s["resources"]},
+                             {r["sha256"] for r in info["resources"]})
+
+    def test_followup_switches_context_and_reuses_argument_guidance(self):
+        api = self.api()
+        receipts = []
+
+        def read_new(selectors):
+            args = dict(skill="manuscript-writing", selectors=selectors, context_id="followup")
+            resources = []
+            for stage in api.build_plan(**args)["stages"]:
+                delivery = api.load_stage(**args, stage_id=stage["id"], receipts=receipts)
+                if delivery["receipt_template"]:
+                    resources.extend(Path(r["path"]).name for r in delivery["receipt_template"]["resources"])
+                    receipts.append(self.acknowledge(delivery))
+            self.assertEqual(api.check_coverage(**args, receipts=receipts)["status"], "ACKNOWLEDGED")
+            return set(resources)
+
+        task = "axes.task.local-edit"
+        literature = {"paragraph-logic.md", "literature-support.md", "external-evidence.md", "evidence-note.md"}
+        wording = read_new(["axes.task.confirmed-polish", "axes.section.abstract"])
+        self.assertTrue(literature.isdisjoint(wording))
+        self.assertEqual(read_new([task, "axes.section.abstract"]), literature)
+        self.assertEqual(read_new([task, "axes.section.introduction"]), {"introduction.md"})
+        self.assertEqual(read_new(["conditional_loads.literature_support"]), set())
+        self.assertEqual(read_new([task, "axes.section.hypotheses"]), {"hypotheses.md"})
+        self.assertEqual(read_new([task, "axes.section.hypotheses"]), set())
 
     def test_plan_and_delivery_are_not_read_coverage(self):
         api = self.api()

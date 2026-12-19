@@ -9,17 +9,47 @@ Psychology Paper（PP）是给心理学论文作者用的改稿插件，可以�
 - **查文献与找回原文。** 为稿里的一句话找依据，回到方法段核对研究实际用了哪一版量表。你可以把选中的文献和 PDF 留到下一篇稿子用，也可以从本机 Zotero 找回当时画的那句话。
 - **看数据还能回答什么。** 比如原稿只报告每个人的平均值，数据却保留了每次选择。PP 可以指出逐次记录还能回答什么、比较合适的方法，在你同意后复算原分析或试算候选模型。
 
+**0.9.0 更新**　核对改稿前后哪些引文发生了变化。先改一段、再转入正式项目时，可以沿用已经在 TXT 里改过的文字。普通安装可以核查交给 PP 的检索记录。只有外部工具主动传回网页检索和打开记录时，PP 才能据此提示遗漏，插件不会自动读取浏览历史。
+
 ## 第一次怎么用
 
 1. **安装后，在论文项目里开一个新对话。** 按你使用的平台选择安装说明。[Codex 安装](#github-distribution-and-another-codex-computer) · [Claude Code 安装](#install-from-github)
-2. **附上初稿，或指出项目里哪份文件是当前稿。** 在 Codex 里可以直接说「帮我改一下这篇文章」，也可以用 `$psychology-paper` 指名调用。在 Claude Code 里输入 `/psychology-paper:psychology-paper 帮我改一下这篇文章`。
+2. **把要改的段落直接贴在聊天里，也可以附上初稿或指出项目里的当前稿。** 在 Codex 里可以直接说「帮我改一下这篇文章」，也可以用 `$psychology-paper` 指名调用。在 Claude Code 里输入 `/psychology-paper:psychology-paper 帮我改一下这篇文章`。
 3. **按你手头的问题接着谈。** 还没定刊时，可以先让 PP 通读，或只看你最拿不准的一段。按目标期刊通改全文时，再一起确认期刊、文章主线和篇幅。拿到建议后，像平时和合作者说话一样划定取舍就可以，例如「第二段按你说的改，第一段保留我的原话」。
+
+## 作者使用手册
+
+**Codex CLI 没有自动选中 PP 时**，可用 `codex features list` 查看 `omit_skill_descriptions`。若该项存在且为 `true`，可用 `codex --disable omit_skill_descriptions` 启动一次会话，让模型看到可用技能的简介。这会增加启动时的文字量，不改全局设置，也不保证模型一定调用 PP。此选项已在 CLI 0.177.1 核对。
+
+**先用稿件副本。** PP 可以检查经它交付的候选，无法强制模型每次都调用插件，也管不到模型用其他工具直接改文件。即使模型说“检查通过”，也可能还没读过你给的论文。下面的话按需选用，用你自己的说法也可以。
+
+### 想改论证，但不知道哪里缺证据
+
+> 帮我改这段引言。你先看哪一步推得太快，核对我给的论文。缺直接依据时可以查公开文献。先给我 TXT 候选和修改理由，保留原稿。
+
+只允许离线核对时，把检索那句换成“只用我给的材料，缺什么告诉我”。如果模型没进入 PP，可以用上面的 Codex 或 Claude Code 命令指名调用，再接着说你的要求。
+
+### 拿到候选后，看一句关键的话
+
+假设稿里写“闭卷回忆比重读更有利于一周后记住内容”。模型如果只说“调整了衔接，保留原有引文”，你可以抓住“一周后”这个细节接着问。
+
+> “一周后”出自哪项实验？把支持这句话的原句或表格、页码或小节给我看。按它实际比较的条件，你建议我怎么写，为什么？
+
+**核对一下，原研究是否真的比较了闭卷回忆和重读，又是否在一周后测验。** 如果只测了当场表现，可以请模型另找延迟测验的证据，或把结论限定在当场表现上。只读到作者摘要时，应标明“摘要级别支持，全文未取得”。搜索结果里的简述只能作为线索。现有依据够用就保留，不必凑引文。
+
+### 内容定了以后想润色，或模型动了不该动的地方
+
+- **内容与润色**　第一次说“帮我写顺一点”，PP 会先核对推论和依据。证据够用就沿用。确认这批内容后，PP 会问你要不要再顺一下语言。你同意才在原 TXT 上润色。你也可以直接让它继续下一段或合稿。明确只改错字、标点或忠实翻译时，按指定范围处理。
+- **模型准备直接改原稿**　“先停下。请用 PP 另交一份 TXT，原文、修改稿和改动说明放在一起。”如果已经写回，先对照保留的原件核对差异。
+- **想自己改**　“这一批继续用原来的 TXT。我会在里面改，等我说合稿再出 Word。”合稿前可让模型读回你手改的那句话，确认用的是这一版。
+
+---
 
 **Codex 最低建议使用配置 / Minimum recommended Codex configuration:** **GPT-5.6-Sol** (`gpt-5.6-sol`), **medium** reasoning effort（中等推理强度）. Claude Code has no evaluated model minimum yet.
 
-Early-stage research assistant. Current release: **0.8.0**. This release adds editable revision batches, targeted revisions in response to reviewer comments, and author-requested Word delivery. Previous releases remain available from the [release archive](https://github.com/hmy77100-max/psychology-paper/releases).
+Early-stage research assistant. The current release is **0.9.0**. It compares citations across revisions, delivers the checked text directly to TXT, and links existing local batches when you start a full manuscript project. Previous releases remain available from the [release archive](https://github.com/hmy77100-max/psychology-paper/releases).
 
-Psychology Paper supports evidence-calibrated psychology manuscript work in Codex and Claude Code. It diagnoses the task, learns the target journal's writing style, audits the manuscript against the study design, prepares bilingual revision candidates, and supports reproducible quantitative-analysis reconstruction. Authors can keep readings across manuscripts and look up highlights in local Zotero. The plugin does not modify source data or manuscript files.
+Psychology Paper supports evidence-calibrated psychology manuscript work in Codex and Claude Code. It diagnoses the task, learns the target journal's writing style, audits the manuscript against the study design, prepares bilingual revision candidates, and supports reproducible quantitative-analysis reconstruction. Authors can keep readings across manuscripts and look up highlights in local Zotero. The plugin does not modify source data or manuscript files. A model can skip PP or use other tools to edit files directly. Work on a copy and check the cited passage before adopting a claim.
 
 Version 0.6.0 connects understanding the research design to noticing useful information in retained data, shares analysis contracts and controlled statistical helpers across the existing modules, and packages the same five Skills for Claude Code. Existing installations need an explicit update. Author decisions govern analysis adoption and manuscript changes; no fixed argument or preferred model is imposed.
 
@@ -53,7 +83,17 @@ Review responsibilities and external evidence support are implemented. Methods r
 
 ## GitHub distribution and another Codex computer
 
-The supported distribution scope is deliberately narrow:
+For a first installation, download the [0.9.0 ZIP](https://github.com/hmy77100-max/psychology-paper/releases/download/v0.9.0/psychology-paper-0.9.0.zip) and extract it to a permanent folder. With a Codex CLI that supports the bundled marketplace, run these commands from that folder.
+
+```sh
+codex plugin marketplace add .
+codex plugin add psychology-paper@psychology-paper-github
+codex plugin list --marketplace psychology-paper-github
+```
+
+Open a new task after installation. PP checks the literature records it receives. Checking for omitted papers from web search also requires a host that explicitly passes search and open events to PP. An ordinary installation has no automatic access to those events.
+
+For a separate marketplace you manage yourself, the following options apply.
 
 - A private GitHub repository may store the source. A second computer must have permission to clone that repository.
 - A public GitHub repository may store the same source after the portability and privacy checks pass.
@@ -96,7 +136,7 @@ The details command lists the installed skills without sending a prompt. Launch 
 
 ### Load a local copy for one session
 
-The repository contains a minimal Claude Code manifest at `.claude-plugin/plugin.json`. Claude Code uses the existing root `skills/` directory by default, sharing the five Skills, resource manifests and Python helpers with Codex. The wrapper adds no agents, hooks, permission presets or duplicated Skill tree. Codex-specific interface metadata stays in `.codex-plugin/plugin.json`. Both manifests declare version `0.8.0`.
+The repository contains a minimal Claude Code manifest at `.claude-plugin/plugin.json`. Claude Code uses the existing root `skills/` directory by default, sharing the five Skills, resource manifests and Python helpers with Codex. The wrapper adds no agents, hooks, permission presets or duplicated Skill tree. Codex-specific interface metadata stays in `.codex-plugin/plugin.json`. Both manifests declare version `0.9.0`.
 
 From the cloned repository root, use an installed Claude Code CLI for local manifest validation:
 
@@ -163,9 +203,21 @@ python -X utf8 scripts/revision_check.py preflight --project-root "C:\path\to\pr
 python -X utf8 scripts/revision_check.py stage --project-root "C:\path\to\project" --section introduction
 ```
 
-These are internal commands, not required author replies. Load `conditional_loads.revision_checks` through the manuscript-writing loader for the record contract and reuse it across unchanged units. Full-mode acceptance binds the standard project file, approved journal profile, actual source hash, author-confirmed framing and adopted counted baseline. After counted adoption, refresh the derived baseline before accepting another candidate. By default, candidate checks and decision proposals are read-only. Stage notes are planning advice, not a compulsory drafting sequence. Initialization/legacy structural validation alone does not mean full-revision readiness.
+These are internal commands. The assistant prepares the candidate record. Use the same `--project-root` (default current directory) for loading and delivery. Ordinary local, section and full revisions automatically load literature support. Supply the original instruction with `--author-request`. Use `shared_loads.candidate_format` for the record format and `conditional_loads.literature_support` for the inline `evidence_review` contract.
 
-`candidate --save` registers the batch's source range, editable TXT path and revised-text heading. The author can revise the file in the sidebar. Further edits to the same batch use that file. When the author asks to assemble the final manuscript, `decision --save --intent AUTHORIZE_MERGE` records the scope and actual reply, and `decision --intent MERGE_CONFIRMED` reads the selected passages for export. A completed project preflight returns the TXT candidate as the next action.
+First edits include literature support, even for vague requests to improve the prose. Keep typo and punctuation corrections within the original passage (`internal`). For faithful `axes.task.translation`, use `--language-only-request`. Offer a language pass after content approval. On assent, load `axes.task.confirmed-polish` with `--confirmed-batch`, `--content-confirmation` and `--language-only-request`. Supply the same arguments on staged reads. Pass `language_entry` and `language_only_request` to the checker, plus `content_confirmation`, `batch_path` and the latest `expected_sha256` for polishing. The entry is tied to the current TXT. An open evidence question still needs review.
+
+For a pasted passage in a standalone folder, send `source_text`, `display_text` and `evidence_review` as UTF-8 JSON to `candidate --save --record -`. First ordinary direct loads with an author instruction can list up to eight PDF names from the top level of the working folder. The loader does not open the PDFs.
+
+For a manuscript lookup use `python -X utf8 scripts/literature_query.py --query "public terms" --brief --for-passage`. Supply the exact original passage via local stdin. Only the public query goes to the index. PP tracks the returned `paper_ids` across searches for this passage. A general lookup without this option stays independent. Host web searches require the assistant to supply the paper list in `search.hits`. The candidate checker matches each entry to a located reading or an explicit access barrier and checks the proposed sentence against the revised body. The receipt counts distinct readings by access level. The author chooses which papers to cite.
+
+The CLI uses `psychology-paper-<user digest>/scope.sqlite3` in the system temporary directory. It stores digests of the session, workspace, instruction (or empty marker), scoped passage and paper identifiers with 24-hour expiry. Each table ignores expired rows and clears them on its next registration. Hosts without a session ID share scope within one workspace. PP cannot authenticate an author's words, observe unreported external calls, verify a quotation or judge the scientific inference.
+
+Load `conditional_loads.revision_checks` for full-mode preflight, budgets and decisions. Full-mode acceptance binds the standard project file, approved journal profile, actual source hash, author-confirmed framing and adopted counted baseline. After counted adoption, refresh the derived baseline before accepting another candidate. By default, candidate checks and decision proposals are read-only. Stage notes are planning advice, not a compulsory drafting sequence. Initialization/legacy structural validation alone does not mean full-revision readiness.
+
+In projects and standalone folders, `candidate --save` writes the checked bytes to one editable TXT per batch and returns its path, SHA-256 and exact `display_text`. A successful `candidate` check without `--save` returns `CHECKED_ONLY` and creates no file. For reviewer comments, show the returned `display_text` verbatim in chat with the plain filename and no download link. Otherwise, give a short receipt linking the TXT.
+
+Projects also register the batch's source range, TXT path and revised-text heading. Read back the author's sidebar edits before updating that file. When the author asks to assemble the final manuscript, `decision --save --intent AUTHORIZE_MERGE` records the scope and actual reply, and `decision --intent MERGE_CONFIRMED` reads the selected passages for export. A completed project preflight returns the TXT candidate as the next action.
 
 Task-scoped bilingual sync checks observed Chinese and English versions under standing authorization. It generates corresponding English candidates after an in-scope change; it is not a background watcher, automatic adoption or Word overwrite.
 

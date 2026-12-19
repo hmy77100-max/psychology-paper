@@ -112,7 +112,8 @@ class WritingSafetyTests(unittest.TestCase):
         self.assertIn("existing literature authorization", text)
         self.assertIn("Reuse a known scope and proceed", text)
         self.assertIn("ask only when a material scope is missing or changes", text)
-        self.assertIn("Search permission never implies adoption or insertion", text)
+        self.assertIn("Search permission never implies adoption or insertion into the manuscript", text)
+        self.assertIn("proposed citations in revision candidates", text)
 
     def test_evidence_caveat_has_no_position_quota_or_repeated_audit(self) -> None:
         text = WRITING_WORKFLOW.read_text(encoding="utf-8")

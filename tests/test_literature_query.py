@@ -2,9 +2,11 @@
 
 import io
 import json
+import os
 import sys
+import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
@@ -35,11 +37,107 @@ def single(work):
 
 
 class SourceSelectionTests(unittest.TestCase):
+    def test_paper_ids_keep_published_and_preprint_versions_separate(self):
+        records = [{"doi": DOI}, {"pmid": "42", "doi": DOI.upper()},
+                   {"arxiv_id": "2101.00001v1", "journal_doi": DOI},
+                   {"arxiv_id": "2101.00001v2", "journal_doi": DOI}, {"pmid": "42"},
+                   {"pmid": "100"}, {"source_id": "AGR:991"}, {"openalex_id": "W123"}]
+        self.assertEqual(literature_query.paper_ids(records),
+            [DOI, "arxiv:2101.00001v1", "arxiv:2101.00001v2", "pmid:100", "AGR:991", "W123"])
+
+    def test_bound_query_sends_only_bibliography_and_records_papers_locally(self):
+        import review_evidence as review
+        original = "Unpublished manuscript paragraph"
+        issue = "local-issue"
+        with tempfile.TemporaryDirectory() as tmp, patch.object(tempfile, "tempdir", tmp), \
+                patch.dict(os.environ, CODEX_THREAD_ID="bound-session"), patch.object(sys, "stdin", None), \
+                patch.object(literature_query, "fetch_json", return_value=work_list(WORK)) as fetch:
+            key = review.bind_passage(tmp, original)
+            lookup = ["--query", "visual tracking", "--brief", "--project-root"]
+            args = lookup + [tmp, "--passage-key", key, "--issue", issue]
+            for root, invalid in ((tmp, "a" * 64), (str(Path(tmp) / "other"), key)):
+                self.assertEqual(self.run_cli(lookup + [root, "--passage-key", invalid])[0], 2)
+            with patch.dict(os.environ, CODEX_THREAD_ID="other-session"):
+                self.assertEqual(self.run_cli(args)[0], 2)
+            fetch.assert_not_called()
+            code, result = self.run_cli(args)
+            self.assertEqual((code, result["paper_ids"], result["issue_id"]), (0, [DOI], issue))
+            self.assertNotIn(key, str(result))
+            params = parse_qs(urlsplit(fetch.call_args.args[0]).query)
+            self.assertEqual(params["query.bibliographic"], ["visual tracking"])
+            for local in (original, key, issue, tmp):
+                self.assertNotIn(local, str(params))
+            _, pending = review.passage_papers(tmp, original)
+            self.assertEqual(len(pending), 2)
+            self.assertEqual(review.passage_papers(tmp, original + " change")[1], set())
+            fetch.return_value = work_list()
+            code, result = self.run_cli(args[:-1] + ["another-issue"])
+            self.assertEqual((code, result["status"], result["paper_ids"]), (0, "not_found", []))
+            self.assertEqual(len(review.passage_papers(tmp, original)[1]), 3)
+
+    def test_local_passage_key_cannot_be_reused_as_a_search_term(self):
+        key = "ab" * 32
+        with patch("review_evidence.passage_papers"), \
+                patch.object(literature_query, "fetch_json", return_value=work_list(WORK)) as fetch, \
+                patch.object(literature_query, "query_europepmc", return_value={"status": "not_found"}) as fulltext:
+            for public in (["--query", "tracking " + key],
+                           ["--doi", "10.1234/" + key],
+                           ["--source", "europepmc", "--pmcid", "PMC123456", "--phrase", key]):
+                code, msg = self.run_cli(public + ["--passage-key", key])
+                self.assertEqual((code, msg["status"]), (2, "invalid_input"))
+                self.assertNotIn(key, str(msg))
+            fetch.assert_not_called()
+            fulltext.assert_not_called()
+
+    def test_bad_passage_keys_never_reach_network_or_read_stdin(self):
+        with patch.object(literature_query, "urlopen") as transport, patch.object(sys, "stdin", None), \
+                redirect_stderr(io.StringIO()):
+            args = ["--query", "visual tracking", "--passage-key"]
+            for key in ("", "x" * 64, "ab" * 31):
+                self.assertEqual(self.run_cli(args + [key])[0], 2)
+            with self.assertRaises(SystemExit):
+                self.run_cli(args + ["a" * 64, "--for-passage"])
+            transport.assert_not_called()
+
+    def test_unscoped_queries_remain_read_only(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(tempfile, "tempdir", tmp), \
+                patch.object(literature_query, "fetch_json", return_value=work_list(WORK)):
+            code, response = self.run_cli(["--query", "learning", "--brief"])
+            self.assertEqual(code, 0)
+            self.assertNotIn("paper_ids", response)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+            with patch.object(sys, "stdin", io.StringIO("  ")):
+                code, response = self.run_cli(["--query", "learning", "--for-passage"])
+            self.assertEqual((code, response["status"]), (2, "invalid_input"))
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
     def run_cli(self, args):
         output = io.StringIO()
         with redirect_stdout(output):
             code = literature_query.main(args)
         return code, json.loads(output.getvalue())
+
+    def test_partial_pubmed_lookup_tracks_only_returned_records(self):
+        import review_evidence as review
+        from load_skill_resources import _digest
+        with tempfile.TemporaryDirectory() as tmp, patch.object(tempfile, "tempdir", tmp), \
+                patch.dict(os.environ, CODEX_THREAD_ID="partial-session"):
+            for flags in ([], ["--issue", "q1"]):
+                with self.subTest(flags=flags):
+                    key = review.bind_passage(tmp, "tracking " + str(flags))
+                    partial = dict(literature_query.result_envelope("PubMed"), status="partial",
+                                   records=[{"pmid": "31"}], returned=1, missing_pmids=["84"],
+                                   detail="Missing PubMed summary.")
+                    with patch.object(literature_query, "query_pubmed", return_value=partial):
+                        code, out = self.run_cli(["--source", "pubmed", "--query", "attention",
+                                                  "--project-root", tmp, "--passage-key", key, "--brief"] + flags)
+                    self.assertEqual((code, out["status"], out["missing_pmids"], out["detail"]),
+                                     (2, "partial", ["84"], "Missing PubMed summary."))
+                    self.assertEqual(out.get("paper_ids"), ["pmid:31"])
+                    expected = {_digest(key, "pmid:31")}
+                    if flags:
+                        expected.add("issue:" + _digest(key, "q1"))
+                    self.assertEqual(review.passage_papers(tmp, passage_key=key)[1], expected)
 
     def test_pubmed_search_retains_field_warnings_in_compact_results(self):
         result = dict(literature_query.result_envelope("PubMed"), status="candidates", returned=1,
@@ -471,6 +569,38 @@ class EuropePMCTests(unittest.TestCase):
         self.assertEqual("PMC123",out["pmcid"])
         self.assertNotIn("abstract",json.dumps(out).lower())
         self.assertEqual("no_passage",self.passages(self.xml,section="Results")["status"])
+
+    def test_repeated_phrases_search_once_and_return_each_location_in_body_order(self):
+        xml = self.xml.replace(b"read instructions.</p>", b"read instructions.</p><p>Participants also read instructions.</p><p>Other.</p>")
+        output = io.StringIO()
+        with patch.object(literature_query, "urlopen", return_value=io.BytesIO(xml)) as transport, redirect_stdout(output):
+            self.assertEqual(0, literature_query.main([
+                "--source", "europepmc", "--pmcid", "PMC123", "--section", "methods", "--limit", "5",
+                "--phrase", "read", "--phrase", "ADAPTED  scale", "--phrase", "scale", "--phrase", "O.her",
+            ]))
+        transport.assert_called_once()
+        result = json.loads(output.getvalue())
+        self.assertEqual([1, 2, 3], [p["body_paragraph"] for p in result["passages"]])
+        self.assertEqual(3, result["total_matches"])
+        self.assertFalse(result["truncated"])
+
+    def test_distant_matches_in_one_paragraph_count_separately_only_for_multiple_phrases(self):
+        xml = self.xml.replace(b"We used the ", b"scale near start. " + b"filler " * 160 + b"We used the ")
+        options = dict(section="Methods", passage_query=["scale", "adapted"])
+        first, last = self.passages(xml, **options)["passages"]
+        self.assertEqual(("p1", "p1"), (first["paragraph_id"], last["paragraph_id"]))
+        self.assertLessEqual(first["text_start"] + len(first["text"]), last["text_start"])
+        self.assertIn("scale near start", first["text"])
+        self.assertIn("adapted scale", last["text"])
+        clipped = self.passages(xml, limit=1, **options)
+        self.assertEqual(([first], 2, True), (clipped["passages"], clipped["total_matches"], clipped["truncated"]))
+        single = self.passages(xml, section="Methods", passage_query="scale")
+        self.assertEqual(([first], 1, False), (single["passages"], single["total_matches"], single["truncated"]))
+
+    def test_single_phrase_cli_still_passes_a_string(self):
+        with patch.object(literature_query, "query_europepmc", return_value={"status": "no_passage"}) as lookup, redirect_stdout(io.StringIO()):
+            literature_query.main(["--source", "europepmc", "--pmcid", "PMC123", "--phrase", "adapted scale"])
+        self.assertEqual("adapted scale", lookup.call_args.kwargs["passage_query"])
 
     def test_clipping_around_a_late_match_and_bounded_paragraph_count(self):
         extended = self.xml.replace(b'We used the ', b'previous text ' * 180 + b'We used the ')

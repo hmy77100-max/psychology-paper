@@ -3,17 +3,21 @@ import base64
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 import subprocess
 import unittest
+from unittest.mock import patch
 from xml.etree import ElementTree as ET
 from zipfile import ZIP_DEFLATED, ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import revision_check as revision
 from project_state import render_json_frontmatter
+import load_skill_resources as loader
 
 
 class RevisionWorkflowTests(unittest.TestCase):
@@ -29,6 +33,7 @@ class RevisionWorkflowTests(unittest.TestCase):
         self.unit = {"id": "body-1", "section": "introduction", "function": "motivate question",
                      "closure": "complete rationale", "spans": [[0, len(self.original)]], "status": "PENDING"}
         self.record = {"mode": "chinese", "source": self.source,
+                       "evidence_review": self.internal_review(),
                        "extraction": {**self.extract, "source_sha256": self.source["sha256"]},
                        "unit": self.unit, "artifact": self.artifact}
         self.profile = self.root / "journal.md"
@@ -50,6 +55,21 @@ class RevisionWorkflowTests(unittest.TestCase):
                 {"id": "keywords", "section": "keywords", "status": "PENDING"}]}}
         self.save_state()
 
+    def internal_review(self):
+        return [{"issue_id": "local", "question": "原文如何表述？", "manuscript_location": "正文",
+                 "action": "internal", "search_note": "核原稿", "counterevidence": "无", "coverage_limit": "原句",
+                 "conclusion": "保留原意", "stop_reason": "无外部判断", "evidence_status": "ALIGNED",
+                 "sources": [{"source_id": "a", "reference": "original", "locator": "正文",
+                              "observed_support": "原文", "access_level": "excerpt",
+                              "relation": "supports", "applicability": "原句"}]}]
+
+    def translation_record(self, request):
+        self.record.pop("evidence_review", None)
+        self.record.update(mode="chinese-to-english", language_only_request=request,
+            artifact=self.file("translated.txt", f"中文原文\n{self.original}\n修改后英文\nRevised.\n中文回译\n回译。"),
+            language_entry=loader.language_entry("manuscript-writing", ["axes.task.translation"], request, self.root))
+        return self.record
+
     def file(self, name, text):
         p = self.root / name
         p.write_text(text, encoding="utf-8")
@@ -62,6 +82,306 @@ class RevisionWorkflowTests(unittest.TestCase):
 
     def test_cross_paragraph_candidate_matches_whole_logical_unit(self):
         self.assertEqual(revision.validate_candidate(self.record, self.root), [])
+
+    def isolate_scope(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, {"TMPDIR": folder, "TEMP": folder, "TMP": folder,
+                                                  "CODEX_THREAD_ID": "thread-A"}))
+        self.enterContext(patch.object(tempfile, "tempdir", folder))
+        return Path(folder)
+
+    def language_entry(self, request, task="translation", *more):
+        flags = ["--language-only-request", request] if request else []
+        return subprocess.run([sys.executable, "-X", "utf8", str(Path(loader.__file__)),
+            "--skill", "manuscript-writing", "--select", "axes.task." + task,
+            *flags, *more], cwd=self.root,
+            capture_output=True, text=True, encoding="utf-8")
+
+    def assert_needs_evidence(self, result):
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertNotIn('"language_entry":', result.stdout)
+        self.assertEqual(json.loads(result.stdout)["status"], "LITERATURE_SUPPORT_REQUIRED")
+
+    def test_first_edit_always_reviews_evidence_even_for_legacy_polish_requests(self):
+        for request in ("这个地方帮我改得像论文一点。", "这段是我脑电实验前面的，帮我看看怎么写顺。"):
+            with self.subTest(request=request):
+                result = self.language_entry(request, "wording-only")
+                self.assertNotIn('"language_entry":', result.stdout)
+                self.assertIn('literature-support.md', result.stdout)
+
+    def test_confirmed_polish_needs_current_batch_confirmation_and_permission(self):
+        self.isolate_scope()
+        root, draft = self.pasted_candidate()
+        saved = revision.save_candidate(root, draft)
+        path = root / saved["path"]
+        before = path.read_bytes()
+        confirm, ask = "内容就按这版。", "可以，顺一下语言。"
+        flags = ["--project-root", str(root), "--confirmed-batch", saved["path"],
+                 "--content-confirmation", confirm]
+        for request, args in ((None, flags), (ask, flags[:-2]), (ask, flags[:2])):
+            result = self.language_entry(request, "confirmed-polish", *args)
+            self.assertNotIn('"language_entry":', result.stdout)
+            self.assertIn('literature-support.md', result.stdout)
+        result = self.language_entry(ask, "confirmed-polish", *flags)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("literature-support.md", result.stdout)
+        entry = json.loads(result.stdout.splitlines()[-1])["language_entry"]
+        record = {"source_text": self.original, "display_text": draft["display_text"].replace("有待", "还有待"),
+                  "expected_sha256": saved["sha256"], "batch_path": saved["path"], "language_entry": entry,
+                  "language_only_request": ask, "content_confirmation": confirm}
+        for wrong in ({"batch_path": "other.txt"}, {"language_only_request": "下一段"},
+                      {"content_confirmation": ""}, {"expected_sha256": "0"*64}, {"evidence_issues": ["new"]}):
+            with self.assertRaises(revision.EvidenceRequired):
+                revision.save_candidate(root, {**record, **wrong})
+        self.assertEqual(path.read_bytes(), before)
+        updated = revision.save_candidate(root, record)
+        self.assertEqual(updated["path"], saved["path"])
+        self.assertNotEqual(updated["sha256"], saved["sha256"])
+        with self.assertRaises(revision.EvidenceRequired):
+            revision.save_candidate(root, {**record, "expected_sha256": updated["sha256"]})
+
+    def test_live_confirmation_offers_polish_only_for_approved_batch(self):
+        self.inline_candidate()
+        saved = revision.save_candidate(self.root, self.record)
+        choice = {**self.record, "artifact": {"path": saved["path"], "sha256": saved["sha256"]}}
+        choice.pop("display_text")
+        for intent in ("ADVANCE_ONLY", "PARTIAL", "DEFER", "REJECT", "RETAIN_CURRENT"):
+            self.assertNotIn("offer_polish_for", revision.propose_decision(self.root, choice, intent, "先这样"))
+        approved = revision.propose_decision(self.root, choice, "APPROVE_CURRENT", "这段可以")
+        self.assertEqual(approved.get("offer_polish_for"), [self.unit["id"]])
+        self.assertEqual(approved["status"], "BATCH_LOCATED")
+        self.assertFalse(approved["write_allowed"])
+        consent = "那再顺一下。"
+        result = self.language_entry(consent, "confirmed-polish", "--content-confirmation", "这段可以",
+                                     "--confirmed-batch", saved["path"])
+        entry = json.loads(result.stdout.splitlines()[-1])["language_entry"]
+        polish = {**self.record, "batch_path": saved["path"], "expected_sha256": saved["sha256"],
+                  "content_confirmation": "这段可以", "language_only_request": consent, "language_entry": entry}
+        polish.pop("evidence_review")
+        polish["display_text"] = polish["display_text"].replace("合并后的候选", "两段合并为一段")
+        self.assertFalse(revision.validate_candidate(polish, self.root))
+        batch = self.root / saved["path"]
+        batch.write_bytes(batch.read_bytes().replace("合并后的候选".encode(), "作者亲手改的".encode()))
+        polish["expected_sha256"] = hashlib.sha256(batch.read_bytes()).hexdigest()
+        with self.assertRaisesRegex(revision.EvidenceRequired, "language_entry"):
+            revision.save_candidate(self.root, polish)
+        self.assertIn("作者亲手改的", batch.read_text(encoding="utf-8"))
+
+    def test_repeat_load_cannot_downgrade_unlabelled_ordinary_edit(self):
+        # D loaded local-edit with no request text, then repeated the exact
+        # author message as a language exception from a separate process.
+        self.isolate_scope()
+        request = "帮我顺一顺引言第一段，读起来有点散。"
+        for root in (self.root, self.root / "standalone"):
+            root.mkdir(exist_ok=True)
+            args = ["--project-root", str(root), "--select", "axes.section.introduction",
+                    "--select", "shared_loads.candidate_format"]
+            initial = self.language_entry(None, "local-edit", *args)
+            self.assertIn("literature-support.md", initial.stdout)
+            self.assert_needs_evidence(self.language_entry(request, "translation", *args))
+            for task in ("wording-only", "confirmed-polish"):
+                result = self.language_entry("只压缩首句。", task, *args, "--author-request", request)
+                self.assertIn("literature-support.md", result.stdout)
+                self.assertNotIn('"language_entry":', result.stdout)
+            later = self.language_entry("只翻译这段。", "translation", *args, "--author-request", request)
+            self.assertEqual(later.returncode, 0, later.stderr)
+            self.assertIn("language_entry", json.loads(later.stdout.splitlines()[-1]))
+            self.assert_needs_evidence(self.language_entry(request))
+
+    def test_ordinary_scope_blocks_prior_receipt_but_not_other_work(self):
+        folder = self.isolate_scope()
+        request = "只翻译。"
+        self.translation_record(request)
+        self.assertFalse(revision.validate_candidate(self.record, self.root))
+        ordinary = self.language_entry(None, "section-rewrite", "--author-request", request)
+        self.assertEqual(ordinary.returncode, 0, ordinary.stderr)
+        self.assertTrue(revision.validate_candidate(self.record, self.root))
+        with self.assertRaisesRegex(ValueError, "language_entry"):
+            revision.save_candidate(self.root, self.record)
+        decision = revision.propose_decision(self.root, self.record, "APPROVE_CURRENT", "可以")
+        self.assertEqual(decision["status"], "LITERATURE_SUPPORT_REQUIRED")
+        self.assert_needs_evidence(self.language_entry(" " + request + "\n"))
+        self.assertIn('"language_entry":', self.language_entry(request, "translation",
+                      "--project-root", str(self.root.parent)).stdout)
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": "thread-B"}):
+            self.assertIn('"language_entry":', self.language_entry(request).stdout)
+        self.assert_needs_evidence(self.language_entry(request))
+        db, = folder.glob("psychology-paper-*/scope.sqlite3")
+        for text in (request, str(self.root), "thread-A", self.original):
+            self.assertNotIn(text.encode(), db.read_bytes())
+        with sqlite3.connect(db) as conn:
+            conn.execute("UPDATE ordinary_scope SET expires=0")
+        conn.close()
+        self.assertIn('"language_entry":', self.language_entry(request).stdout)
+
+    def test_stage_scope_ignores_planning_and_follows_real_reads(self):
+        folder = self.isolate_scope()
+        request = "帮我理清这段。"
+        for args in (["--describe"], ["--list-selectors"], ["--plan", "--context-id", "intent"],
+                     ["--check-coverage", "--context-id", "intent"], ["--max-chars", "1"]):
+            self.language_entry(None, "full-manuscript", *args)
+        self.assertIn('"language_entry":', self.language_entry(request).stdout)
+        self.assertFalse(list(folder.rglob("scope.sqlite3")))
+        result = self.language_entry(None, "full-manuscript", "--stage", "0", "--context-id", "intent")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_needs_evidence(self.language_entry(request))
+
+    def test_no_language_exception_from_nonempty_request_alone(self):
+        self.record.pop("evidence_review")
+        self.record.update(language_only_request="帮我顺一顺引言第一段，读起来有点散。")
+        self.record.pop("language_entry", None)
+        expected = (self.root / ".psychology-paper" / "PROJECT.md").read_bytes()
+        self.assertTrue(revision.validate_candidate(self.record, self.root))
+        with self.assertRaisesRegex(ValueError, "language_entry"):
+            revision.save_candidate(self.root, self.record)
+        self.assertEqual(expected, (self.root / ".psychology-paper" / "PROJECT.md").read_bytes())
+        self.assertEqual(revision.propose_decision(self.root, self.record, "APPROVE_CURRENT",
+            "可以")["status"], "LITERATURE_SUPPORT_REQUIRED")
+        standalone = self.root / "isolated"
+        standalone.mkdir()
+        self.assertTrue(revision.validate_candidate(self.record, standalone))
+
+    def test_only_an_explicit_language_load_can_supply_the_exception(self):
+        self.isolate_scope()
+        request = "第一句有点啰嗦，帮我压缩一下，后面别动。"
+        for task, extra in (("local-edit", []), ("full-manuscript", []), ("section-rewrite", []),
+                            ("wording-only", ["--select", "axes.task.local-edit"]),
+                            ("wording-only", ["--select", "conditional_loads.literature_support"]),
+                            ("wording-only", ["--select", "axes.task.translation"])):
+            with self.subTest(task=task, extra=extra):
+                result = self.language_entry(request, task, *extra, "--project-root", str(self.root / "mixed"))
+                self.assertNotIn('"language_entry":', result.stdout)
+        original = "只翻译，不改论点。"
+        result = self.language_entry(original, "translation")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn(original, result.stdout)
+        self.assertNotIn("literature-support.md", result.stdout)
+        entry = json.loads(result.stdout.splitlines()[-1])["language_entry"]
+        record = {**self.record, "language_only_request": original, "language_entry": entry}
+        record.pop("evidence_review")
+        self.assertTrue(revision.validate_candidate(record, self.root), "translation cannot exempt Chinese edits")
+        record = {**self.translation_record(original), "language_entry": entry}
+        self.assertFalse(revision.validate_candidate(record, self.root))
+        for wrong in ({"language_entry": "wording-only"}, {"language_entry": True},
+                      {"language_only_request": "帮我顺一顺引言第一段，读起来有点散。"},
+                      {"evidence_review": []}, {"evidence_issues": ["direct study"]}):
+            self.assertTrue(revision.validate_candidate({**record, **wrong}, self.root))
+        self.assertTrue(revision.validate_candidate(record, self.root.parent))
+
+    def test_author_can_narrow_scope_after_an_ordinary_request(self):
+        self.isolate_scope()
+        original = "整理一下这段。"
+        initial = self.language_entry(None, "local-edit", "--author-request", original)
+        self.assertEqual(initial.returncode, 0, initial.stderr)
+        self.assert_needs_evidence(self.language_entry(original))
+        self.translation_record(original)
+        self.assertTrue(revision.validate_candidate(self.record, self.root))
+        request = "前面先别改了。只译这段。"
+        result = self.language_entry(request, "translation", "--project-root", str(self.root / "."))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        entry = json.loads(result.stdout.splitlines()[-1])["language_entry"]
+        self.record.update(language_only_request=request, language_entry=entry)
+        self.assertEqual(revision.save_candidate(self.root, self.record)["status"], "CANDIDATE_SAVED")
+
+    def test_unreviewed_candidate_returns_full_support_before_any_write(self):
+        entry = (loader.PLUGIN_ROOT / "skills/manuscript-writing/SKILL.md").read_text(encoding="utf-8")
+        self.record.pop("evidence_review")
+        self.record["evidence_issues"] = ["prediction"]
+        self.record["read_complete"] = True
+        self.assertTrue(revision.validate_candidate(self.record, self.root))
+        display = Path(self.record.pop("artifact")["path"]).read_text(encoding="utf-8")
+        self.record["display_text"] = display
+        self.unpositioned_candidate()
+        before = {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
+        for flag in ([], ["--save"]):
+            result = self.run_cli("candidate", *flag, "--record", "local-record.json")
+            self.assertNotEqual(result.returncode, 0)
+            body = json.loads(result.stdout)
+            self.assertEqual(body["status"], "LITERATURE_SUPPORT_REQUIRED")
+            self.assertIn(body["status"], entry, "Writing entry needs to handle the returned status")
+            self.assertIn("prediction", str(body["errors"]))
+            self.assertIn("scripts/literature_query.py", body["literature_support"])
+            self.assertIn("摘要级别支持", body["literature_support"])
+        self.assertEqual(before, {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()})
+
+    def test_recorded_gap_survives_language_shortcut_and_in_place_retry(self):
+        self.state["revision"]["units"][0]["evidence_issues"] = ["prediction"]
+        self.save_state()
+        with self.assertRaisesRegex(ValueError, "prediction"):
+            revision.save_candidate(self.root, self.record)
+        self.assertTrue(revision.validate_candidate(self.record, self.root))
+        self.record.pop("evidence_review")
+        missing = "作者仅允许离线核对，随稿未附原始研究。"
+        note = {"issue_id": "prediction", "question": "能预测行为吗？", "manuscript_location": "第一段",
+                "action": "blocked", "barrier": "offline", "search_note": "只查了作者提供的目录",
+                "counterevidence": "没有核到", "coverage_limit": missing, "sources": [],
+                "conclusion": "现有材料只报告意向，建议把行为预测留作本文要检验的问题。", "stop_reason": "缺论文原文",
+                "evidence_status": "UNRESOLVED"}
+        self.record["evidence_review"] = [note]
+        text = Path(self.record.pop("artifact")["path"]).read_text(encoding="utf-8")
+        self.record["display_text"] = text + missing
+        with self.assertRaisesRegex(ValueError, "conclusion"):
+            revision.save_candidate(self.root, self.record)
+        self.record["display_text"] += note["conclusion"]
+        result = revision.save_candidate(self.root, self.record)
+        self.assertEqual(result["status"], "CANDIDATE_SAVED")
+        self.assertTrue(result["path"].startswith("10000"))
+        path = self.root / result["path"]
+        untouched = path.read_bytes()
+        self.record.update(expected_sha256=result["sha256"], display_text=text)
+        with self.assertRaisesRegex(ValueError, "prediction"):
+            revision.save_candidate(self.root, self.record)
+        self.assertEqual(path.read_bytes(), untouched)
+
+    def test_unregistered_approval_cannot_skip_review_or_block_retention(self):
+        choices = self.two_paragraph_decisions()
+        first = choices[0]["record"]
+        first.pop("evidence_review")
+        for intent, record in [("APPROVE_CURRENT", first), ("BATCH", {"decisions": choices})]:
+            result = revision.propose_decision(self.root, record, intent, "采用第一段，第二段保留。")
+            self.assertEqual(result["status"], "LITERATURE_SUPPORT_REQUIRED")
+            self.assertNotIn("proposed_state", result)
+        self.assertFalse(revision.propose_decision(self.root, first, "RETAIN_CURRENT", "留原文")["errors"])
+
+    def test_sidebar_edit_of_registered_batch_does_not_repeat_model_review(self):
+        revision.save_candidate(self.root, self.record)
+        self.record.pop("evidence_review")
+        path = Path(self.artifact["path"])
+        self.record["artifact"] = self.file(path.name, path.read_text(encoding="utf-8").replace("候选。", "作者手改。"))
+        for intent in ("APPROVE_CURRENT", "ADVANCE_ONLY", "DEFER", "REJECT", "PARTIAL"):
+            with self.subTest(intent=intent):
+                self.assertFalse(revision.propose_decision(self.root, self.record, intent, "作者的原话")["errors"])
+
+    def test_confirmed_legacy_binding_does_not_require_a_new_review(self):
+        self.record.pop("evidence_review")
+        self.state["revision"]["units"][0].update(status="APPROVED", source_sha256=self.source["sha256"],
+            approved_artifact_sha256=self.artifact["sha256"], author_response="当时已选定")
+        self.save_state()
+        result = revision.propose_decision(self.root, self.record, "APPROVE_CURRENT", "保持上一版")
+        self.assertFalse(result["errors"])
+        self.assertEqual(result["proposed_state"]["revision"]["units"][0]["author_response"], "当时已选定")
+
+    def test_translation_text_alone_is_not_an_evidence_note(self):
+        self.record.pop("evidence_review")
+        self.record.pop("artifact")
+        quote = "The test measured recall."
+        review = {"issue_id": "recall", "question": "What was tested?", "manuscript_location": "§1",
+                  "action": "reuse", "search_note": "Read the supplied report.", "citation_use": [],
+                  "counterevidence": "None found", "coverage_limit": "one study",
+                  "conclusion": "测验只记录了回忆成绩，建议将学习效果具体写成回忆成绩。", "stop_reason": "Measured outcome known",
+                  "evidence_status": "BOUNDED", "sources": [{"source_id": "report", "reference": "Demo (2025)",
+                  "locator": "p. 3", "observed_support": quote, "access_level": "full_text",
+                  "relation": "supports", "applicability": "test outcome"}]}
+        self.record.update(mode="chinese-to-english", evidence_issues=["recall"], evidence_review=[review])
+        display = f"中文原文\n{self.original}\n修改后英文\nRevised.\n中文回译\n"
+        note = f"Demo (2025), p. 3: {quote}"
+        self.record["display_text"] = display + note
+        self.assertTrue(revision.validate_candidate(self.record, self.root))
+        self.record["display_text"] = display + "回译后的正文。\n\n" + note
+        self.assertIn("conclusion", str(revision.validate_candidate(self.record, self.root)))
+        self.record["display_text"] += "\n" + review["conclusion"]
+        self.assertFalse(revision.validate_candidate(self.record, self.root))
+        self.assertEqual(revision.save_candidate(self.root, self.record)["display_text"], self.record["display_text"])
 
     def test_missing_original_reordered_sections_and_empty_notes_fail(self):
         for text in ["修改后中文\n候选\n必要说明\n理由", "修改后中文\n候选\n中文原文\n原文\n必要说明\n理由",
@@ -125,6 +445,20 @@ class RevisionWorkflowTests(unittest.TestCase):
             revision._batch_path(self.root, "sub/../draft.txt")
         with self.assertRaises(ValueError):
             revision._batch_path(self.root, ".psychology-paper/draft.txt")
+
+    def test_live_choice_uses_same_project_for_equivalent_root_on_save_and_read(self):
+        self.inline_candidate()
+        saved = revision.save_candidate(self.root, self.record)
+        choice = {"unit": saved["unit"], "artifact": {"path": saved["path"], "sha256": saved["sha256"]}}
+        child = self.root / "sub"
+        child.mkdir()
+        alias = child / ".."
+        with self.subTest("save"):
+            revision._save_live_decision(alias, choice, "APPROVE_CURRENT", "保留这段")
+            self.assertEqual(revision.read_adopted(self.root.resolve(), saved["unit"])["text"], "合并后的候选。")
+        with self.subTest("read"):
+            revision._save_live_decision(self.root.resolve(), choice, "APPROVE_CURRENT", "保留这段")
+            self.assertEqual(revision.read_adopted(alias, saved["unit"])["text"], "合并后的候选。")
 
     def test_unknown_scope_unconfirmed_framing_and_unapproved_profile_block(self):
         for field in ("scope", "framing", "profile"):
@@ -348,6 +682,7 @@ class RevisionWorkflowTests(unittest.TestCase):
             artifact = self.file(unit_id + ".txt",
                 f"中文原文\n{original}\n修改后中文\n{revised}\n必要说明\n明确本段论点。")
             record = {"mode": "chinese", "source": self.source, "extraction": extraction,
+                      "evidence_review": self.internal_review(),
                       "unit": copy.deepcopy(unit), "artifact": artifact}
             units.append(unit)
             decisions.append({"intent": intent, "record": record})
@@ -525,6 +860,233 @@ class RevisionWorkflowTests(unittest.TestCase):
         return subprocess.run([sys.executable, "-X", "utf8", str(Path(revision.__file__)), command,
             "--project-root", str(self.root), *args], capture_output=True, text=True, encoding="utf-8")
 
+    def inline_candidate(self):
+        display = Path(self.record.pop("artifact")["path"]).read_text(encoding="utf-8")
+        self.record["display_text"] = (display + "\n\n补充说明保留原样。  \n").replace("\n", "\r\n")
+
+    def standalone_candidate(self):
+        self.inline_candidate()
+        (self.root / ".psychology-paper" / "PROJECT.md").unlink()
+        (self.root / ".psychology-paper").rmdir()
+
+    def pasted_candidate(self):
+        root = self.root / "empty"
+        root.mkdir()
+        limitation = "作者要求离线处理，未附原始研究。"
+        conclusion = "缺少行为数据，建议保留为待检验的问题。"
+        review = {"issue_id": "behavior", "question": "能预测行为吗？", "manuscript_location": "贴文首段",
+                  "action": "blocked", "barrier": "offline", "search_note": "仅查看贴文",
+                  "counterevidence": "无法核实", "coverage_limit": limitation, "sources": [],
+                  "conclusion": conclusion, "stop_reason": "缺原始材料", "evidence_status": "UNRESOLVED"}
+        display = f"中文原文\n{self.original}\n修改后中文\n这一关系有待检验。\n必要说明\n{limitation}{conclusion}\n"
+        return root, {"source_text": self.original, "display_text": display.replace("\n", "\r\n"),
+                      "evidence_review": [review]}
+
+    def test_pasted_stdin_checks_and_saves_one_txt_without_source_files(self):
+        root, record = self.pasted_candidate()
+        command = [sys.executable, "-X", "utf8", str(Path(revision.__file__)), "candidate", "--record", "-"]
+
+        def submit(body, *args):
+            return subprocess.run([*command, *args], input=json.dumps(body, ensure_ascii=False), cwd=root,
+                                  capture_output=True, text=True, encoding="utf-8")
+
+        self.assert_needs_evidence(submit({k: v for k, v in record.items() if k != "evidence_review"}, "--save"))
+        checked = submit(record)
+        self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+        self.assertEqual(json.loads(checked.stdout)["status"], "CHECKED_ONLY")
+        self.assertEqual(list(root.iterdir()), [])
+        result = submit(record, "--save")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        saved = json.loads(result.stdout)
+        self.assertEqual(saved["status"], "CANDIDATE_SAVED")
+        self.assertFalse(saved["scientific_verification"])
+        self.assertEqual(saved["display_text"], record["display_text"])
+        path = root / saved["path"]
+        self.assertEqual(list(root.iterdir()), [path])
+        self.assertRegex(path.name, r"^10000-.*\.txt$")
+        self.assertEqual(path.read_bytes(), record["display_text"].encode())
+        self.assertEqual(saved["sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
+
+    def test_pasted_revisions_reuse_the_original_and_guard_author_edits(self):
+        root, record = self.pasted_candidate()
+        first = revision.save_candidate(root, record)
+        path = root / first["path"]
+        record["source_text"] = self.original.replace("\n", "\r\n")
+        self.assertEqual(revision.save_candidate(root, record)["path"], path.name)
+        edited = record["display_text"].replace("这一关系", "作者补写的关系").encode()
+        path.write_bytes(edited)
+        record.update(display_text=edited.decode() + "补充说明。")
+        for stale in ({}, {"expected_sha256": first["sha256"]}):
+            with self.assertRaisesRegex(ValueError, "author edits"):
+                revision.save_candidate(root, {**record, **stale})
+        self.assertEqual(path.read_bytes(), edited)
+        revised = revision.save_candidate(root, {**record, "expected_sha256": hashlib.sha256(edited).hexdigest()})
+        self.assertEqual(revised["path"], path.name)
+        self.assertEqual(path.read_bytes(), record["display_text"].encode())
+        self.assertEqual(list(root.iterdir()), [path])
+        other = {**record, "source_text": "另一段。", "display_text": record["display_text"].replace(
+            record["source_text"], "另一段。")}
+        with self.assertRaises(ValueError):
+            revision.save_candidate(root, {**other, "batch_path": path.name, "expected_sha256": revised["sha256"]})
+        self.assertTrue(revision.save_candidate(root, other)["path"].startswith("10001-"))
+        self.assertEqual(path.read_bytes(), record["display_text"].encode())
+
+    def test_pasted_original_and_evidence_must_match_without_mixing_file_references(self):
+        root, record = self.pasted_candidate()
+        for changes in ({"source_text": "第一段原文。"}, {"source_text": None}, {"source_text": " "},
+                        {"mode": "english"}, {"display_text": record["display_text"].replace("必要说明", "中文回译")},
+                        *({key: self.record[key]} for key in ("source", "extraction", "unit", "artifact"))):
+            with self.subTest(keys=list(changes)):
+                mixed = {**record, **changes}
+                self.assertTrue(revision.validate_candidate(mixed, root))
+                with self.assertRaises(ValueError):
+                    revision.save_candidate(root, mixed)
+        with self.assertRaisesRegex(revision.EvidenceRequired, "another"):
+            revision.save_candidate(root, {**record, "evidence_issues": ["another"]})
+        with self.assertRaisesRegex(revision.EvidenceRequired, "conclusion"):
+            revision.save_candidate(root, {**record, "display_text": record["display_text"].replace(
+                record["evidence_review"][0]["conclusion"], "")})
+        self.assertEqual(list(root.iterdir()), [])
+
+    def test_pasted_text_cannot_bypass_a_project_or_an_incomplete_state_directory(self):
+        root, record = self.pasted_candidate()
+        (root / ".psychology-paper").mkdir()
+        for project in (self.root, root):
+            with self.subTest(project=project):
+                before = {p: p.read_bytes() for p in project.rglob("*") if p.is_file()}
+                self.assertTrue(revision.validate_candidate(record, project))
+                with self.assertRaisesRegex(ValueError, "project"):
+                    revision.save_candidate(project, record)
+                self.assertEqual(before, {p: p.read_bytes() for p in project.rglob("*") if p.is_file()})
+
+    def test_pasted_translation_preserves_the_language_entry_and_notes_checks(self):
+        root, record = self.pasted_candidate()
+        display = f"中文原文\n{self.original}\n修改后英文\nRevised.\n中文回译\n回译。"
+        limit = record["evidence_review"][0]["coverage_limit"] + record["evidence_review"][0]["conclusion"]
+        with self.assertRaisesRegex(revision.EvidenceRequired, "conclusion"):
+            revision.save_candidate(root, {**record, "display_text": display + limit})
+        request = "只翻译这一段，不改论点。"
+        translation = {"source_text": self.original, "display_text": display, "language_only_request": request}
+        with self.assertRaisesRegex(revision.EvidenceRequired, "language_entry"):
+            revision.save_candidate(root, translation)
+        translation["language_entry"] = loader.language_entry(
+            "manuscript-writing", ["axes.task.translation"], request, root)
+        saved = revision.save_candidate(root, translation)
+        self.assertEqual(saved["heading"], "修改后英文")
+        self.assertNotIn("mode", translation)
+
+    def test_checked_only_returns_no_delivery_and_changes_nothing(self):
+        self.inline_candidate()
+        self.file("record.json", json.dumps(self.record))
+        before = {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
+        result = self.run_cli("candidate", "--record", "record.json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        body = json.loads(result.stdout)
+        self.assertEqual(body["status"], "CHECKED_ONLY")
+        self.assertTrue(body["read_only"])
+        self.assertNotIn("path", body)
+        self.assertEqual(before, {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()})
+
+    def test_project_save_returns_exact_input_including_notes_and_newlines(self):
+        self.inline_candidate()
+        self.file("record.json", json.dumps(self.record))
+        response = self.run_cli("candidate", "--save", "--record", "record.json")
+        self.assertEqual(response.returncode, 0, response.stdout + response.stderr)
+        receipt = json.loads(response.stdout)
+        saved = (self.root / receipt["path"]).read_bytes()
+        self.assertEqual(receipt["status"], "CANDIDATE_SAVED")
+        self.assertEqual(receipt["display_text"], self.record["display_text"])
+        self.assertEqual(saved, receipt["display_text"].encode())
+        self.assertEqual(receipt["sha256"], hashlib.sha256(saved).hexdigest())
+        self.assertEqual(revision.load_project(self.root)["revision"]["units"][0]["status"], "PENDING")
+
+    def test_standalone_save_returns_the_one_complete_txt_and_preserves_author_edits(self):
+        self.standalone_candidate()
+        self.file("record.json", json.dumps(self.record))
+        before = set(self.root.iterdir())
+        response = self.run_cli("candidate", "--save", "--record", "record.json")
+        self.assertEqual(response.returncode, 0, response.stdout + response.stderr)
+        receipt = json.loads(response.stdout)
+        path = self.root / receipt["path"]
+        self.assertEqual(receipt["status"], "CANDIDATE_SAVED")
+        self.assertFalse(receipt["scientific_verification"])
+        self.assertEqual(set(self.root.iterdir()) - before, {path})
+        self.assertRegex(path.name, r"^10000-.*\.txt$")
+        self.assertEqual(receipt["display_text"], self.record["display_text"])
+        self.assertEqual(path.read_bytes(), receipt["display_text"].encode())
+        self.assertEqual(receipt["sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
+        self.record["unit"]["id"] = "same-passage-renamed"
+        self.assertEqual(revision.save_candidate(self.root, self.record)["path"], path.name)
+        edited = receipt["display_text"].replace("合并后的候选。", "作者补了一句。")
+        path.write_bytes(edited.encode())
+        self.record.update(display_text=edited + "新说明。")
+        with self.assertRaises(ValueError):
+            revision.save_candidate(self.root, self.record)
+        self.record.update(expected_sha256=receipt["sha256"])
+        with self.assertRaises(ValueError):
+            revision.save_candidate(self.root, self.record)
+        self.assertEqual(path.read_bytes(), edited.encode())
+        self.record.update(expected_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+        self.assertEqual(revision.save_candidate(self.root, self.record)["path"], path.name)
+        self.assertEqual(path.read_bytes(), self.record["display_text"].encode())
+        self.assertEqual(set(self.root.iterdir()) - before, {path})
+
+    def test_standalone_numbers_bind_source_path_version_and_spans(self):
+        self.standalone_candidate()
+        occupied = self.file("10000-mine.txt", "已有资料。")
+        first = revision.save_candidate(self.root, self.record)
+        self.assertTrue(first["path"].startswith("10001-"))
+        self.record["unit"]["spans"] = [[0, self.original.index("\n")]]
+        self.record["display_text"] = self.record["display_text"].replace("\r\n第二段原文。", "")
+        second = revision.save_candidate(self.root, self.record)
+        self.assertTrue(second["path"].startswith("10002-"))
+        for n, text in enumerate([self.original, self.original + "新增末段。"], 3):
+            self.record["source"] = self.file("other.txt", text)
+            self.record["extraction"]["source_sha256"] = self.record["source"]["sha256"]
+            self.assertTrue(revision.save_candidate(self.root, self.record)["path"].startswith(f"1000{n}-"))
+        self.assertEqual(Path(occupied["path"]).read_text(encoding="utf-8"), "已有资料。")
+        self.assertEqual((self.root / first["path"]).read_bytes(), first["display_text"].encode())
+
+    def test_standalone_rejects_unrelated_files_even_with_their_current_digest(self):
+        self.standalone_candidate()
+        for target in [self.source, self.extract, self.file("other.txt", "作者的文件。")]:
+            with self.subTest(target=target), self.assertRaises(ValueError):
+                revision.save_candidate(self.root, {**self.record, "batch_path": target["path"],
+                                                     "expected_sha256": target["sha256"]})
+            revision.snapshot(target, self.root)
+        receipt = revision.save_candidate(self.root, self.record)
+        path = self.root / receipt["path"]
+        path.write_bytes(b"this file has been repurposed")
+        self.record["expected_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        with self.assertRaises(ValueError):
+            revision.save_candidate(self.root, self.record)
+        self.assertEqual(path.read_bytes(), b"this file has been repurposed")
+
+    def test_standalone_validation_and_readback_must_succeed_before_delivery(self):
+        self.standalone_candidate()
+        before = set(self.root.iterdir())
+        with self.assertRaises(revision.EvidenceRequired):
+            revision.save_candidate(self.root, {**self.record, "evidence_issues": ["effect"]})
+        self.assertEqual(set(self.root.iterdir()), before)
+        with patch("analysis_registry.atomic_write", side_effect=lambda path, *_: path.write_bytes(b"incomplete")) as write:
+            with self.assertRaisesRegex(ValueError, "changed"):
+                revision.save_candidate(self.root, self.record)
+        self.assertEqual(write.call_count, 1)
+
+    def test_incomplete_or_invalid_project_cannot_be_treated_as_standalone(self):
+        self.inline_candidate()
+        project = self.root / ".psychology-paper" / "PROJECT.md"
+        project.unlink()
+        for state in (None, "bad data", render_json_frontmatter({**self.state, "schema": "wrong"}, "")):
+            if state is not None:
+                project.write_text(state, encoding="utf-8")
+            with self.subTest(state=state):
+                before = set(self.root.rglob("*"))
+                self.assertTrue(revision.validate_candidate(self.record, self.root))
+                with self.assertRaises((ValueError, OSError)):
+                    revision.save_candidate(self.root, self.record)
+                self.assertEqual(set(self.root.rglob("*")), before)
+
     def test_live_batch_registers_only_its_editable_txt_location_and_reuses_it(self):
         self.unpositioned_candidate()
         first = self.run_cli("candidate", "--save", "--record", "local-record.json")
@@ -566,6 +1128,179 @@ class RevisionWorkflowTests(unittest.TestCase):
         self.assertNotEqual(first["path"], second_saved["path"])
         self.assertIn("作者改后的第一批。", first_file.read_text(encoding="utf-8"))
         self.assertEqual({p.name for p in (self.root / ".psychology-paper").iterdir()}, {"PROJECT.md"})
+
+    def test_handoff_live_choice_and_latest_sidebar_text_survive_reopen(self):
+        self.standalone_candidate()
+        first = revision.save_candidate(self.root, self.record)
+        path = self.root / first["path"]
+        txt = first["display_text"].replace("合并后的候选", "作者先改")
+        path.write_bytes(txt.encode())
+        created = subprocess.run([sys.executable, str(Path(revision.__file__).with_name("init_project.py")),
+            "--project-root", str(self.root), "--manuscript", self.source["path"],
+            "--confirm-create", "--mode", "local-edit"], capture_output=True)
+        self.assertEqual(created.returncode, 0, created.stderr)
+        update = dict(self.record, expected_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                      display_text=txt.replace("作者先改", "按作者意见改写"))
+        saved = revision.save_candidate(self.root, update)
+        self.assertEqual(saved["path"], first["path"])
+        self.assertEqual(len(revision.load_project(self.root)["revision"]["units"]), 1)
+        decision = {"unit": saved["unit"], "artifact": {"path": saved["path"], "sha256": saved["sha256"]}}
+        self.file("choice.json", json.dumps(decision))
+        response = self.run_cli("decision", "--intent", "APPROVE_CURRENT", "--save",
+                                "--record", "choice.json", "--author-response", "这段可以")
+        self.assertEqual(response.returncode, 0, response.stdout + response.stderr)
+        self.assertNotIn("merge_approval", revision.load_project(self.root)["revision"])
+        self.assertFalse(revision.merge_confirmed(self.root)["status"] == "MERGED")
+        path.write_bytes(saved["display_text"].replace("按作者意见改写", "作者再改").encode())
+        reread = revision.read_adopted(self.root, saved["unit"])
+        self.assertEqual(reread["text"], "作者再改。")
+        self.assertEqual(reread["author_response"], "这段可以")
+        refused = self.run_cli("decision", "--intent", "RETAIN_CURRENT", "--save", "--record",
+                               "choice.json", "--author-response", "保留原稿")
+        self.assertNotEqual(refused.returncode, 0)
+
+    def test_handoff_separated_spans_preserve_middle_and_count_only_modified_text(self):
+        self.word_project()
+        flow = self.state["revision"]
+        first, middle, last = flow["units"]
+        first["spans"] += last["spans"]
+        flow["units"] = [first]
+        flow["merge_base"]["unit_spans"] = {first["id"]: first["spans"]}
+        self.save_state()
+        data = {k: v for k, v in self.record.items() if k != "artifact"}
+        data["display_text"] = "中文原文\n第一段原文。\n\n表内原值\n修改后中文\n开头。\n\n末段\n必要说明\n不包括中段。"
+        saved = revision.save_candidate(self.root, data)
+        request = {"scope": "whole", "units": [first["id"]], "keep_unmapped_original": True}
+        self.accept_proposal(revision.authorize_merge(self.root, request, "请合稿"))
+        merged = revision.merge_confirmed(self.root)
+        self.assertEqual(merged["text"], "开头。\n第二段原文。[1]\n末段")
+        self.assertEqual(merged["body_budget"]["projected"], revision.count_text(merged["text"], "characters"))
+        (self.root / saved["path"]).write_text(data["display_text"].replace("。\n\n末段", "。末段"), encoding="utf8")
+        self.assertIn("part-1", str(revision.merge_confirmed(self.root)["errors"]))
+
+    def test_handoff_review_replaces_only_selected_location_without_splitting_txt(self):
+        source, output = self.word_project()
+        first, second, third = self.state["revision"]["units"]
+        base = {k: v for k, v in self.record.items() if k not in ("unit", "artifact")}
+        request = {"scope": "whole", "units": ["part-1", "part-2"], "original_units": ["part-3"],
+                   "output": str(output)}
+        def show(a, b, x, y):
+            return f"中文原文\n标题\n{a}\n摘要\n{b}\n修改后中文\n标题\n{x}\n摘要\n{y}\n必要说明\n核对原文。"
+        plan = [dict(first, anchor="标题"), dict(second, anchor="摘要")]
+        old = revision.save_candidate(self.root, dict(base, units=plan, display_text=show(
+            "第一段原文。", "第二段原文。[1]", "第一段改文。", "第二段改文。[1]")))
+        previous = self.root / old["path"]
+        previous.write_text(old["display_text"].replace("第二段改文", "作者选择"), encoding="utf8")
+        newer = dict(base, units=plan, new_batch=True,
+            display_text=show("第一段改文。", "作者选择。[1]", "第一段弃用。", "第二段审改。[1]"))
+        newer["evidence_review"] = self.internal_review()
+        newer["evidence_review"][0]["sources"][0]["observed_support"] = "作者选择。[1]"
+        with self.assertRaises(ValueError):
+            revision.save_candidate(self.root, dict(newer, display_text=newer["display_text"].replace("作者选择", "漏了修改")))
+        review = revision.save_candidate(self.root, newer)
+        self.assertNotEqual(review["path"], old["path"])
+        active = revision.load_project(self.root)["revision"]["units"]
+        self.assertEqual([u["candidate_location"]["path"] for u in active[:2]], [old["path"]] * 2)
+        review_path = self.root / review["path"]
+        prior = {"path": review["path"], "sha256": review["sha256"]}
+        revision._save_live_decision(self.root, {"unit": "part-1", "artifact": prior},
+                                     "RETAIN_CURRENT", "沿用之前的标题")
+        self.assertEqual(revision.read_adopted(self.root, "part-1")["text"], "第一段改文。")
+        self.file("choice.json", json.dumps({"unit": "part-2", "artifact": prior}))
+        result = self.run_cli("decision", "--intent", "APPROVE_CURRENT", "--save", "--record",
+                              "choice.json", "--author-response", "只采用新摘要")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        edit = dict(base, units=[plan[0]], batch_path=old["path"],
+                    expected_sha256=hashlib.sha256(previous.read_bytes()).hexdigest(),
+                    display_text=previous.read_text(encoding="utf8").replace("第一段改文", "第一段再改"))
+        with self.assertRaises(ValueError):
+            revision.save_candidate(self.root, {**edit, "display_text": edit["display_text"].replace("作者选择", "越界")})
+        self.assertEqual(revision.save_candidate(self.root, edit)["path"], old["path"])
+        self.accept_proposal(revision.authorize_merge(self.root, request, "合成终稿吧"))
+        changed = review["display_text"].replace("第二段审改", "第二段最终修改")
+        review_path.write_text(changed.replace("摘要\n第二段最终", "标题\n第二段最终"), encoding="utf8")
+        self.assertIn("part-2", str(revision.merge_confirmed(self.root)["errors"]))
+        self.assertFalse(output.exists())
+        review_path.write_text(changed, encoding="utf8")
+        previous.write_text(previous.read_text(encoding="utf8").replace("第一段再改", "第一段作者再改"), encoding="utf8")
+        before = set(self.root.rglob("*.txt"))
+        self.assertEqual(revision.merge_confirmed(self.root)["errors"], [])
+        self.assertEqual(set(self.root.rglob("*.txt")), before)
+        with ZipFile(source) as a, ZipFile(output) as b:
+            expected = a.read("word/document.xml").decode().replace("原文。", "作者再改。", 1).replace("原文。", "最终修改。")
+            self.assertEqual(b.read("word/document.xml").decode(), expected)
+
+    def test_handoff_review_can_address_only_the_second_of_two_inherited_spans(self):
+        self.word_project()
+        flow = self.state["revision"]
+        first, second, table = flow["units"]
+        spans = first["spans"] + second["spans"]
+        one = self.file("10000-old.txt", "中文原文\n第一段原文。\n\n第二段原文。[1]\n修改后中文\n标题改文。\n\n旧摘要。[1]\n必要说明\n改写。")
+        group = dict(first, id="old", spans=spans, inherited_local=True,
+                     candidate_location={"path": "10000-old.txt", "heading": "修改后中文"})
+        flow.update(units=[group, table])
+        flow["merge_base"]["unit_spans"] = {"old": spans, "part-3": table["spans"]}
+        self.state["issued_candidate_ids"] = ["10000"]
+        self.unpositioned_candidate()
+        rec = {k: v for k, v in self.record.items() if k not in ("artifact", "unit")}
+        rec.update(units=[second], new_batch=True, display_text="中文原文\n旧摘要。[1]\n修改后中文\n新摘要。[1]\n必要说明\n改摘要。")
+        rec["evidence_review"][0]["sources"][0]["observed_support"] = "旧摘要"
+        newer = revision.save_candidate(self.root, rec)
+        self.assertTrue(newer["path"].startswith("10001"))
+        self.assertEqual(hashlib.sha256(Path(one["path"]).read_bytes()).hexdigest(), one["sha256"])
+        units = revision.load_project(self.root)["revision"]["units"]
+        self.assertEqual(len(units), 3)
+        self.assertEqual(units[0]["candidate_location"]["part"], 1)
+        self.assertEqual(units[1]["candidate_location"]["path"], "10000-old.txt")
+        self.assertEqual(units[1]["review_location"]["path"], newer["path"])
+        rec.update(batch_path=newer["path"], expected_sha256=newer["sha256"],
+                   display_text=rec["display_text"].replace("新摘要", "更新摘要"))
+        rec.pop("new_batch")
+        update = revision.save_candidate(self.root, rec)
+        self.assertEqual(update["path"], newer["path"])
+        self.assertEqual(len(list(self.root.glob("1*.txt"))), 2)
+        choice = {"unit": units[1]["id"], "artifact": {"path": update["path"], "sha256": update["sha256"]}}
+        revision._save_live_decision(self.root, choice, "APPROVE_CURRENT", "用这版摘要")
+        req = {"scope": "whole", "units": [u["id"] for u in units[:2]], "original_units": [table["id"]]}
+        self.accept_proposal(revision.authorize_merge(self.root, req, "请合稿"))
+        self.assertEqual(revision.merge_confirmed(self.root)["text"], "标题改文。\n更新摘要。[1]\n表内原值")
+
+    def test_handoff_ordinary_intake_can_continue_and_merge_local_work_without_invented_budget(self):
+        src, out = self.word_project()
+        self.standalone_candidate()
+        original = revision.save_candidate(self.root, self.record)
+        self.assertTrue(original["path"].startswith("10000"))
+        for i in ("10001", "10002"):
+            self.file(i + "-reserved.txt", "other source")
+        result = subprocess.run([sys.executable, str(Path(revision.__file__).with_name("init_project.py")),
+            "--project-root", str(self.root), "--manuscript", str(src),
+            "--confirm-create", "--extraction", self.extract["path"]], capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(revision.preflight(self.root))
+        first = revision.load_project(self.root)["revision"]["units"][0]
+        record = dict(self.record, unit=self.state["revision"]["units"][1],
+            display_text="中文原文\n第二段原文。[1]\n修改后中文\n第二段继续。[1]\n必要说明\n只改正文。")
+        self.assertTrue(revision.save_candidate(self.root, record)["path"].startswith("10003"))
+        request = {"scope": "whole", "units": [first["id"], record["unit"]["id"]],
+                   "keep_unmapped_original": True, "output": str(out)}
+        self.accept_proposal(revision.authorize_merge(self.root, request, "合稿吧"))
+        self.assertEqual(revision.merge_confirmed(self.root)["errors"], [])
+        self.assertTrue(out.is_file())
+        self.assertTrue(revision.preflight(self.root))
+
+    def test_handoff_invalid_mapping_cannot_divert_an_author_decision(self):
+        self.unpositioned_candidate()
+        revision.save_candidate(self.root, self.record)
+        state = revision.load_project(self.root)
+        unit = state["revision"]["units"][0]
+        unit.update(status="APPROVED", author_response="采用", source_sha256=state["source_sha256"])
+        unit["candidate_location"].update(part=2, total=1)
+        self.assertTrue(revision.validate_state(state, self.root))
+        unit["candidate_location"] = {"path": "candidate.txt", "heading": "修改后中文"}
+        unit["review_location"] = {"path": "proposed.txt", "heading": "修改后中文"}
+        state["approved_decisions"] = [{"unit_id": unit["id"], "path": "proposed.txt",
+                                        "status": "APPROVED", "source": "user", "author_response": "用这版"}]
+        self.assertTrue(revision.validate_state(state, self.root))
 
     def test_live_batch_does_not_create_another_copy_of_its_adoption_binding(self):
         self.unpositioned_candidate()
@@ -897,6 +1632,38 @@ class RevisionWorkflowTests(unittest.TestCase):
                     self.assertEqual(after.read(name), before.read(name))
         self.assertEqual(source.read_bytes(), original_bytes)
 
+    def test_live_word_merge_keeps_author_citation_edits_even_when_notes_retain_old_sources(self):
+        source, output = self.word_project()
+        body = "第一段报告了正确率（甲，2024）和反应时（乙，2025）。"
+        note = {"issue_id": "measures", "question": "研究报告了哪些指标？", "manuscript_location": "第一段",
+                "action": "reuse", "search_note": "核对随稿研究", "counterevidence": "未见",
+                "coverage_limit": "只涉及测量指标", "stop_reason": "已查到结果表", "evidence_status": "ALIGNED",
+                "conclusion": "两篇分别报告不同指标，建议逐项标出依据。",
+                "revised_span": body, "sources": [], "citation_use": []}
+        notes = [note["conclusion"]]
+        for sid, claim, cite, quote in [("a", "正确率", "（甲，2024）", "正确率为 90%"),
+                                         ("b", "反应时", "（乙，2025）", "反应时为 500 ms")]:
+            note["sources"].append({"source_id": sid, "reference": cite, "access_level": "excerpt",
+                                    "locator": "表1", "observed_support": quote, "relation": "supports",
+                                    "applicability": claim})
+            note["citation_use"].append({"source_id": sid, "claim": claim, "citation": cite})
+            notes.append(f"{cite} 表1 {quote}")
+        display = f"中文原文\n第一段原文。\n修改后中文\n{body}\n必要说明\n" + "\n".join(notes)
+        self.record.pop("artifact")
+        self.record.update(display_text=display, evidence_issues=["measures"], evidence_review=[note])
+        receipt = revision.save_candidate(self.root, self.record)
+        path = self.root / receipt["path"]
+        self.assertEqual(receipt["display_text"], display)
+        self.assertEqual(path.read_bytes(), display.encode("utf-8"))
+        self.register_word_merge(answer="按修改稿合成 Word，其余照原稿。")
+        # A sidebar edit removes one finding and changes the other citation, leaving the notes intact.
+        final = "第一段只报告反应时（丙，2026）。"
+        path.write_text(display.replace(body, final), encoding="utf-8")
+        self.assertFalse(revision.merge_confirmed(self.root)["errors"])
+        with ZipFile(source) as before, ZipFile(output) as after:
+            expected = before.read("word/document.xml").decode().replace(">原文。<", ">只报告反应时（丙，2026）。<")
+            self.assertEqual(after.read("word/document.xml").decode(), expected)
+
     def test_live_word_merge_preserves_word_paragraph_breaks_in_one_batch(self):
         source, output = self.word_project()
         flow = self.state["revision"]
@@ -983,6 +1750,7 @@ class RevisionWorkflowTests(unittest.TestCase):
         unit = self.state["revision"]["units"][2]
         unit.update(spans=[[0, len(local)]], counted_in_budget=False)
         self.save_state()
+        self.record["evidence_review"][0]["sources"][0]["observed_support"] = local
         self.record.update(unit=unit, extraction=local_extract,
             artifact=self.file("table-review.txt", f"中文原文\n{local}\n修改后中文\n第一段定稿。\n必要说明\n表内标明定稿范围。"))
         self.file("candidate-record.json", json.dumps(self.record, ensure_ascii=False))

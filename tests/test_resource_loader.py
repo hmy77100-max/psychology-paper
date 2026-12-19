@@ -1,12 +1,13 @@
 import importlib.util
 import json
+import os
 import re
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
@@ -35,6 +36,145 @@ def import_loader():
 
 
 class ResourceLoaderTests(unittest.TestCase):
+    def test_first_direct_revision_shows_project_pdf_names_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory).resolve()
+            root = work / "当前稿件"
+            root.mkdir()
+            (work / "另一稿.pdf").touch()
+            (root / "子目录.pdf").mkdir()
+            (root / "子目录.pdf" / "嵌套.pdf").touch()
+            (root / "原稿.txt").touch()
+            (root / "附文.pdf").write_bytes(b"PRIVATE CONTENT")
+            (root / "A.PDF").touch()
+            env = dict(os.environ, TMPDIR=directory, TEMP=directory, TMP=directory,
+                       CODEX_THREAD_ID="loader-test")
+
+            def load(*flags, request="改写引言", cwd=work):
+                result = subprocess.run([sys.executable, str(LOADER_PATH), "--skill", "manuscript-writing",
+                    "--select", "axes.task.local-edit", "--project-root", str(root),
+                    "--author-request", request, *flags], cwd=cwd, env=env,
+                    capture_output=True, text=True, encoding="utf-8")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return result.stdout
+
+            for mode in (["--describe"], ["--list-selectors"], ["--plan", "--context-id", "test"]):
+                self.assertNotIn('"project_pdf_names"', load(*mode))
+            first = load()
+            self.assertIn("literature-support.md", first)
+            self.assertIn('"project_pdf_names"', first)
+            self.assertEqual(json.loads(first.splitlines()[-1]), {"project_pdf_names": ["A.PDF", "附文.pdf"]})
+            self.assertNotIn("PRIVATE CONTENT", first)
+            self.assertNotIn('"project_pdf_names"', load(request="  改写引言  ", cwd=root))
+            self.assertIn('"project_pdf_names"', load(request="改写讨论"))
+
+    def test_narrow_unlabelled_and_repeat_loads_never_list_a_directory(self):
+        loader = import_loader()
+        with tempfile.TemporaryDirectory() as directory, patch.object(tempfile, "tempdir", directory):
+            root = Path(directory).resolve() / "paper"
+            root.mkdir()
+            (root / "available.pdf").touch()
+
+            def deliver(task, *flags):
+                args = loader.build_parser().parse_args(["--skill", "manuscript-writing", "--project-root",
+                    str(root), "--select", "axes.task." + task, *flags])
+                return loader._delivery_scope(args)
+
+            request = ["--author-request", "改写摘要"]
+            with patch.object(os, "scandir", side_effect=AssertionError("unexpected directory read")):
+                self.assertNotIn("language_entry", deliver("confirmed-polish", "--language-only-request", "想改一下"))
+                self.assertIn("language_entry", deliver("translation", *request, "--language-only-request", "仅翻译"))
+                self.assertEqual(deliver("section-rewrite"), {})
+                self.assertEqual(deliver("local-edit", "--author-request", "  "), {})
+            self.assertEqual(deliver("full-manuscript", *request), {"project_pdf_names": ["available.pdf"]})
+            with patch.object(os, "scandir", side_effect=AssertionError("repeated directory read")):
+                self.assertEqual(deliver("local-edit", *request), {})
+            _, path = loader._scope_store(root)
+            self.assertNotIn(b"available.pdf", path.read_bytes())
+
+    def test_scope_store_identifies_the_existing_scoped_database(self):
+        loader = import_loader()
+        with tempfile.TemporaryDirectory() as directory, patch.object(tempfile, "tempdir", directory):
+            root = Path(directory) / "paper"
+            context, path = loader._scope_store(root)
+            self.assertFalse(path.exists())
+            self.assertEqual(len(context), 64)
+            self.assertNotEqual(loader._scope_store(root.parent)[0], context)
+            loader._ordinary_scope(root, "改写摘要", register=True)
+            self.assertTrue(path.is_file())
+            self.assertTrue(loader._ordinary_scope(root, "改写摘要"))
+
+    def test_pdf_listing_is_bounded_and_excludes_broad_roots(self):
+        loader = import_loader()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            for index in range(20):
+                (root / f"paper{index}.pdf").touch()
+            with patch.object(Path, "open", side_effect=AssertionError("opened a PDF")):
+                self.assertEqual(len(loader.project_pdf_names(root)), 8)
+            with patch.object(os, "scandir", side_effect=AssertionError("unrelated directory read")):
+                for blocked in (Path.home(), Path(root.anchor), PLUGIN_ROOT, PLUGIN_ROOT / "skills"):
+                    self.assertEqual(loader.project_pdf_names(blocked), [])
+            with patch.object(os, "scandir", side_effect=PermissionError):
+                self.assertEqual(loader.project_pdf_names(root), [])
+            unrelated = Mock()
+            unrelated.name = "notes.txt"
+            with patch.object(os, "scandir") as scan:
+                entries = iter([unrelated] * 129)
+                scan.return_value.__enter__.return_value = entries
+                self.assertEqual(loader.project_pdf_names(root), [])
+                self.assertIs(next(entries), unrelated)
+
+    def test_pdf_listing_does_not_follow_file_or_directory_symlinks(self):
+        loader = import_loader()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            link = Mock()
+            link.name = "alias.pdf"
+            link.is_file.side_effect = lambda *, follow_symlinks=True: follow_symlinks
+            with patch.object(os, "scandir") as scan:
+                scan.return_value.__enter__.return_value = [link]
+                self.assertEqual(loader.project_pdf_names(root), [])
+                link.is_file.assert_called_once_with(follow_symlinks=False)
+                with patch.object(Path, "is_symlink", return_value=True):
+                    self.assertEqual(loader.project_pdf_names(root), [])
+                scan.assert_called_once_with(root)
+
+    def test_task_loads_reuse_declared_groups_and_normal_path_and_budget_checks(self):
+        loader = import_loader()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            skill = root / "skills/example"
+            skill.mkdir(parents=True)
+            (skill / "guide.md").write_text("guide", encoding="utf-8")
+            args = dict(plugin_root=root, skill="example", selectors=["axes.task.x"])
+            manifest = {"skill": "example", "always_load": [],
+                        "axes": {"task": {"x": [], "other": []}},
+                        "conditional_loads": {"context": ["./guide.md"]},
+                        "task_loads": {"x": "context"}}
+            def save():
+                (skill / "manifest.yaml").write_text(json.dumps(manifest), encoding="utf-8")
+
+            save()
+            self.assertEqual(loader.load_skill_resources(**args).total_chars, 5)
+            self.assertEqual(loader.load_skill_resources(**dict(args, selectors=["axes.task.other"])).total_chars, 0)
+            with self.assertRaises(loader.ResourceBudgetError):
+                loader.load_skill_resources(**args, max_chars=4)
+            manifest["conditional_loads"]["context"] = ["../../../outside.md"]
+            save()
+            with self.assertRaisesRegex(loader.ResourceResolutionError, "escapes plugin root"):
+                loader.load_skill_resources(**args)
+            manifest["task_loads"]["x"] = "unknown"
+            save()
+            with self.assertRaisesRegex(loader.ResourceResolutionError, "conditional_loads.unknown"):
+                loader.load_skill_resources(**args)
+            for invalid in ([], {"x": ["context"]}, {"typo": "context"}):
+                with self.subTest(task_loads=invalid):
+                    manifest["task_loads"] = invalid
+                    save()
+                    with self.assertRaises(loader.ResourceResolutionError):
+                        loader.load_skill_resources(**args)
+
     def test_entrypoint_guard_recognizes_bare_relative_markdown_links(self) -> None:
         self.assertIsNotNone(
             DIRECT_MARKDOWN_RESOURCE_LINK.search(
@@ -131,7 +271,7 @@ class ResourceLoaderTests(unittest.TestCase):
 
             with patch.object(Path, "rglob", side_effect=AssertionError("recursive traversal used")), patch.object(
                 Path, "glob", side_effect=AssertionError("directory glob used")
-            ):
+            ), patch.object(os, "scandir", side_effect=AssertionError("skill recovery scanned a directory")):
                 with self.assertRaisesRegex(
                     loader.ResourceResolutionError,
                     r"declared resource is missing.*static/core/missing\.md",

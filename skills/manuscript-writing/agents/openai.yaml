@@ -1,6 +1,6 @@
 interface:
   display_name: "Psychology Manuscript Writing"
-  short_description: "Draft evidence-bounded bilingual revisions"
-  default_prompt: "Use $manuscript-writing to draft a bilingual psychology manuscript revision candidate."
+  short_description: "Revise psychology paragraphs and check their evidence"
+  default_prompt: "Use $manuscript-writing to revise this psychology manuscript passage and explain the changes."
 policy:
   allow_implicit_invocation: true

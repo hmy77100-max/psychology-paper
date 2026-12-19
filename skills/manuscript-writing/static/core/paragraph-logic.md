@@ -1,5 +1,5 @@
-# Paragraph logic
+# What makes this inference plausible?
 
-Understand the author's intended argument and the function of the passage in context. Select enough source to preserve its meaning, even across layout paragraphs; record the function and source span. These source boundaries do not authorize restructuring or enlarging the edit.
+Read backwards from the author's next claim. What has the preceding evidence established? Why does it lead to this particular question, explanation, comparison or prediction? If another explanation could replace the proposed one without changing a word of the rationale, identify the missing premise.
 
-Preserve an effective author argument. When a connection is unclear, identify the missing reasoning and propose a repair supported by the study and literature. Neither a section label nor a preferred problem/evidence/inference sequence determines sentence order. Organization follows the author's purpose and applicable journal requirements.
+Distinguish citation checks from the unexplained step. Check design and results against the manuscript. Search for missing external evidence before drafting. Where justified, write the reasoning into the paragraph. Leave open choices about a variable's role to the author.

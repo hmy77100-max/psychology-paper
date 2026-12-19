@@ -26,6 +26,61 @@ def _absolute_or_project_path(raw_path: str, project_root: Path) -> Path:
     return path.resolve()
 
 
+def validate_revision_locations(state: dict[str, Any], root: Path) -> list[str]:
+    """Check the links, without treating an editable file as proof of consent."""
+    flow = state.get("revision", {})
+    if not isinstance(flow, dict) or not isinstance(flow.get("units", []), list):
+        return ["Invalid revision plan"]
+    errors, locations = [], {}
+    by_unit = {d["unit_id"]: d for d in state.get("approved_decisions") or []
+               if isinstance(d, dict) and isinstance(d.get("unit_id"), str) and d.get("path")
+               and d.get("status") in ("APPROVED", "RETAINED")}
+    for unit in flow.get("units", []):
+        if not isinstance(unit, dict):
+            errors.append("Invalid revision unit")
+            continue
+        uid = unit.get("id")
+        for key in ("candidate_location", "review_location"):
+            if key not in unit:
+                continue
+            loc = unit[key]
+            if (not isinstance(loc, dict) or not isinstance(loc.get("path"), str)
+                    or not loc["path"].strip() or not isinstance(loc.get("heading"), str)
+                    or not loc["heading"].strip()):
+                errors.append(f"{uid}: invalid {key}")
+                continue
+            path = _absolute_or_project_path(loc["path"], root)
+            if not path.is_relative_to(root) or path.is_relative_to(root / ".psychology-paper") or path.suffix.lower() != ".txt":
+                errors.append(f"{uid}: invalid batch path")
+            part, total = loc.get("part", 1), loc.get("total", 1)
+            anchors = loc.get("anchors")
+            if (type(part) is not int or type(total) is not int or not 1 <= part <= total
+                    or ("part" in loc) != ("total" in loc)
+                    or (anchors is not None and (not isinstance(anchors, list) or len(anchors) != total
+                        or not all(isinstance(a, str) and a.strip() for a in anchors)
+                        or len(set(anchors)) != total))):
+                errors.append(f"{uid}: invalid selector in {loc['path']}")
+                continue
+            shape = (loc["heading"], total, anchors)
+            schema, seen = locations.setdefault(path, (shape, set()))
+            if schema != shape or part in seen:
+                errors.append(f"{uid}: ambiguous passage in {loc['path']}")
+            seen.add(part)
+        prior = by_unit.get(uid)
+        if unit.get("live_choice") or (prior and unit.get("candidate_location")):
+            selected = unit.get("candidate_location")
+            if prior and (not isinstance(selected, dict) or not selected.get("path")
+                          or not isinstance(prior["path"], str) or prior["status"] != unit.get("status")
+                          or _absolute_or_project_path(prior["path"], root) != _absolute_or_project_path(selected["path"], root)):
+                errors.append(f"{uid}: the recorded author choice points to another batch")
+            if (not unit.get("candidate_location") or unit.get("approval_binding")
+                    or unit.get("status") not in ("APPROVED", "RETAINED")
+                    or not str(unit.get("author_response") or "").strip()
+                    or unit.get("source_sha256") != state.get("source_sha256")):
+                errors.append(f"{uid}: current author choice has no matching batch or source")
+    return errors
+
+
 def validate_state(state: dict[str, Any], project_root: Path) -> list[str]:
     errors: list[str] = []
     if state.get("schema") != "psychology-paper-project":
@@ -187,6 +242,7 @@ def validate_state(state: dict[str, Any], project_root: Path) -> list[str]:
         ):
             errors.append("issued_candidate_ids must contain only five-digit strings")
 
+    errors.extend(validate_revision_locations(state, project_root))
     return errors
 
 

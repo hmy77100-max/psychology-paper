@@ -1,15 +1,15 @@
 # Writing workflow
 
-Identify the current source and location, task, language, effective author choices, evidence and relevant journal requirements. Reuse settled information; clarify only material gaps.
+Use the current source, task, language, author decisions and journal requirements. Record the unit's function and source span across paragraphs as needed. Preserve sound reasoning and the author's organization. Reading context never expands the edit.
 
-For literature-dependent work check the existing literature authorization. Reuse a known scope and proceed; ask only when a material scope is missing or changes. Use conditional_loads.literature_support for the author's actual argument, not a mandatory introduction skeleton. Search permission never implies adoption or insertion.
+Check evidence first. Offer polish after content approval. Work within existing literature authorization. Reuse a known scope and proceed. For access, ask only when a material scope is missing or changes. Show proposed citations in revision candidates. Search permission never implies adoption or insertion into the manuscript.
 
-Compare source and candidate for omitted findings, changed numbers, directions, samples, terms, citations and claim strength. Preserve frozen values; evidence-backed corrections still require authorization within the task.
+Check for omitted findings and changes to numbers, direction, samples, terms, citations or claim strength. Respect frozen values and edit permissions.
 
-Apply cumulative effective decisions. Check the candidate against applicable requirements; leave unexamined cross-section or bilingual dependencies pending. Use prose_diagnostics for a concrete expression problem; examples are not a blacklist.
+Verify cumulative requirements. Leave unchecked bilingual or cross-section changes pending. Use prose_diagnostics for specific problems, never as a blacklist.
 
-Place necessary boundaries where readers need them; no location or sentence quota applies. Do not repeat the full audit explanation across sections. A synchronization list can identify affected locations without copying that explanation into each passage.
+Place limits where needed with no location or sentence quota. Do not repeat the full audit explanation across sections. List affected locations once.
 
-Persist reusable user-specific style only with explicit approval through conditional_loads.confirmed_style_delta. One-off wording instructions remain local.
+Persist style only with explicit approval via conditional_loads.confirmed_style_delta. Keep one-off edits local.
 
-Deliver the batch TXT. Follow the author's next request.
+Deliver the batch TXT and follow the author's reply.

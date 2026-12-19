@@ -1,6 +1,6 @@
 """Check and save review versions, record author decisions, and export confirmed copies.
 
-These checks bind real files, not caller-supplied 'valid' flags. They do not
+These checks bind source files or the supplied standalone passage. They do not
 judge scientific truth, infer approval from words, or overwrite the source manuscript.
 """
 from __future__ import annotations
@@ -24,9 +24,9 @@ from xml.parsers import expat
 from xml.sax.saxutils import escape
 import zipfile
 
-from candidate_ids import allocate_candidate_id
+from candidate_ids import allocate_candidate_id, numbered_txts, standalone_suffix
 from project_state import extract_json_frontmatter, evaluate_rules, load_state_rules
-from validate_project import validate_state, RULE_PATH
+from validate_project import validate_state, validate_revision_locations, RULE_PATH
 from workflow_guards import calculate_body_budget
 
 LABELS = {
@@ -74,21 +74,29 @@ def candidate_parts(record, root):
 
 
 def _parse_candidate(data, mode):
-    text = text_of(data).strip()
-    labels = LABELS.get(mode)
-    if labels is None:
+    if mode not in LABELS:
         raise ValueError("Unsupported candidate language mode")
+    observed, parts = _candidate_sections(data)
+    if observed != mode:
+        raise ValueError("Candidate headings do not match the declared language mode")
+    return parts
+
+
+def _candidate_sections(data):
+    text = text_of(data).strip()
     # Plain TXT headings are stable and also let authors edit with any editor.
     all_labels = set(x for group in LABELS.values() for x in group)
     heading = re.compile(r"^(?:#{1,3} )?(" + "|".join(re.escape(x) for x in sorted(all_labels)) + r")\s*$", re.M)
     matches = list(heading.finditer(text))
-    if tuple(m.group(1) for m in matches) != labels:
+    headings = tuple(m.group(1) for m in matches)
+    mode = next((key for key, labels in LABELS.items() if labels == headings), None)
+    if mode is None:
         raise ValueError("Candidate must contain the three required headings once, in order")
     parts = [text[m.end():matches[i + 1].start() if i < 2 else len(text)].strip()
              for i, m in enumerate(matches)]
     if any(not p for p in parts):
         raise ValueError("All three candidate parts must be non-empty")
-    return parts
+    return mode, parts
 
 
 def unit_source(record, root):
@@ -121,13 +129,102 @@ def passage_at_spans(text, spans):
     return "\n\n".join(parts).strip()
 
 
+class EvidenceRequired(ValueError):
+    def __init__(self, errors, report=None):
+        self.report = report or {}
+        super().__init__("; ".join(errors))
+        self.errors = errors
+
+    def result(self):
+        # Return the actual module to a caller that went straight to candidate
+        # delivery. No second routing decision or loader receipt is required.
+        from load_skill_resources import load_skill_resources, render_text, ResourceResolutionError
+        errors = list(self.errors)
+        try:
+            support = render_text(load_skill_resources(
+                skill="manuscript-writing", selectors=["conditional_loads.literature_support"]))
+        except ResourceResolutionError as exc:
+            errors.append(str(exc))
+            support = ""
+        return {"status": "LITERATURE_SUPPORT_REQUIRED", "errors": errors,
+                "literature_support": support, "read_only": True, "scientific_verification": False, **self.report}
+
+
+def _check_delivery(record, parts, planned, root):
+    from review_evidence import check_candidate
+
+    if str(record.get("language_entry", "")).startswith("confirmed-polish:") and "evidence_review" not in record:
+        try:
+            if planned is not None:
+                location = planned["candidate_location"]
+                path = _batch_path(root, location["path"])
+                if location["heading"] != LABELS[record["mode"]][1]:
+                    raise ValueError("Different language")
+            else:
+                path, _ = _standalone_path(root, record)
+            if (path != _batch_path(root, record["batch_path"]) or
+                    hashlib.sha256(path.read_bytes()).hexdigest() != record.get("expected_sha256")):
+                raise ValueError("Different batch")
+        except (ValueError, OSError, KeyError, TypeError):
+            raise EvidenceRequired(["Polish only the current confirmed batch. Reopen its latest TXT."])
+
+    # Keep translation and evidence comments separate without adding a fourth heading.
+    notes = parts[2] if record["mode"] == "chinese" else parts[2].partition("\n\n")[2]
+    checked_items, report = set(), {}
+    errors = check_candidate(record, original=parts[0], revised=parts[1], notes=notes,
+                             planned=planned, project_root=root, checked_items=checked_items, report=report)
+    if errors:
+        raise EvidenceRequired(errors, report)
+    return checked_items, report
+
+
+def _has_project(root):
+    # A missing, inaccessible or redirected PROJECT.md inside an existing
+    # state directory must never switch delivery to standalone mode.
+    try:
+        (root / ".psychology-paper").lstat()
+    except FileNotFoundError:
+        return False
+    if not _review_location(root, "PROJECT.md").is_file():
+        raise ValueError("Incomplete project: missing .psychology-paper/PROJECT.md")
+    return True
+
+
+def _candidate_project(root):
+    state = load_project(root)
+    errors = validate_state(state, root)
+    if errors:
+        raise ValueError("; ".join(errors))
+    return state
+
+
+def _validate_delivery(record, root):
+    root = Path(root).resolve()
+    if "units" in record or "new_batch" in record:
+        *_, checked = _mapped_batch(root, _candidate_project(root), record)
+        return checked[1]
+    record, _, parts = _candidate_input(root, record)
+    planned = _candidate_unit(root, _candidate_project(root), record) if _has_project(root) else None
+    _, report = _check_delivery(record, parts, planned, root)
+    return report
+
+
 def validate_candidate(record, root):
     try:
-        source = unit_source(record, root)
-        parts = candidate_parts(record, root)
-        if parts[0] != source:
-            raise ValueError("Original passage does not exactly match the full logical unit")
+        _validate_delivery(record, root)
+    except EvidenceRequired as exc:
+        return exc.errors
     except (OSError, ValueError, KeyError, TypeError, AttributeError, UnicodeError) as exc:
+        return [str(exc)]
+    return []
+
+
+def _existing_candidate_errors(record, root):
+    """Advancing or declining an existing draft creates no new evidence claim."""
+    try:
+        if candidate_parts(record, root)[0] != unit_source(record, root):
+            return ["Original passage does not exactly match the full logical unit"]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         return [str(exc)]
     return []
 
@@ -136,8 +233,14 @@ def load_project(root):
     return extract_json_frontmatter(root / ".psychology-paper" / "PROJECT.md")[0]
 
 
+def _local_scope(state):
+    return state.get("mode") == "local-edit" or (
+        not state.get("mode") and state.get("current_stage") == "INTAKE" and
+        any(u.get("inherited_local") for u in state["revision"]["units"]))
+
+
 def _local_without_budget(state):
-    return state.get("mode") == "local-edit" and state["body_budget"].get("status") == "UNSET"
+    return _local_scope(state) and state["body_budget"].get("status") == "UNSET"
 
 
 def preflight(root, *, for_decision=False):
@@ -229,7 +332,7 @@ def _nonadoption(state, record, intent, utterance, root):
     result = {"status": "REVISION_REQUIRED" if intent == "PARTIAL" else intent,
               "errors": [], "proposed_state": state}
     if intent == "ADVANCE_ONLY":
-        errors = validate_candidate(record, root)
+        errors = _existing_candidate_errors(record, root)
         return {"status": "INVALID_CANDIDATE", "errors": errors} if errors else result
 
     # A decision about a different draft cannot withdraw a previous version.
@@ -239,10 +342,11 @@ def _nonadoption(state, record, intent, utterance, root):
     if len(matches) == 1:
         target = matches[0]
         if target.get("candidate_location"):
-            errors = validate_candidate(record, root)
+            errors = _existing_candidate_errors(record, root)
             if errors:
                 return {"status": "INVALID_CANDIDATE", "errors": errors}
             _check_live_decision(root, state, target, record)
+            target.pop("live_choice", None)
             target.update(status="PENDING", last_review={"intent": intent, "author_response": utterance})
             return result
         if (target.get("status") in ACCEPTED and target.get("approved_artifact_sha256")
@@ -341,7 +445,8 @@ def propose_decision(root, record, intent, utterance, explicit_override=""):
             candidate = item["record"]
             try:
                 binding = _approval_reference(candidate)
-                original, revised, _ = candidate_parts(candidate, root)
+                parts = candidate_parts(candidate, root)
+                original, revised, _ = parts
             except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
                 return {"status": "INVALID_CANDIDATE", "errors": [str(exc)]}
             unit = binding["unit"]
@@ -385,6 +490,8 @@ def propose_decision(root, record, intent, utterance, explicit_override=""):
             if not existing or previous is None:
                 if any(target.get(key) != value for key, value in unit.items()):
                     raise ValueError("Candidate range or function differs from the planned unit")
+                if not existing and choice == "APPROVE_CURRENT":
+                    _check_delivery(candidate, parts, target, root)
                 counted = not local_without_budget and target.get("counted_in_budget", unit["section"] not in LATE)
                 if not existing and counted and binding["extraction"]["sha256"] != budget["baseline"]["sha256"]:
                     return {"status": "PREFLIGHT_REQUIRED", "errors": ["Counted candidate must be extracted from the current adopted baseline"]}
@@ -429,10 +536,8 @@ def propose_decision(root, record, intent, utterance, explicit_override=""):
         for target in units:
             if target["id"] in live_choices:
                 target.pop("last_review", None)
-                if live_choices[target["id"]] == "RETAIN_CURRENT":
-                    target["status"] = "RETAINED"
-                elif target.get("status") == "RETAINED":
-                    target["status"] = "PENDING"
+                target.update(status=statuses[live_choices[target["id"]]], author_response=utterance,
+                              source_sha256=state["source_sha256"], live_choice=True)
                 continue
             if target["id"] not in chosen:
                 if target["section"] in invalidated:
@@ -446,13 +551,18 @@ def propose_decision(root, record, intent, utterance, explicit_override=""):
                 target.update(status=status, approval_binding=binding, source_sha256=state["source_sha256"],
                     approved_artifact_sha256=binding["artifact"]["sha256"], author_response=utterance,
                     author_stage_request=explicit_override, body_revision=revision["content_revision"])
+        accepted = [uid for uid, choice in live_choices.items() if choice == "APPROVE_CURRENT"]
+        accepted.extend(uid for uid, (status, _, existing) in chosen.items() if status == "APPROVED" and not existing)
+        offer = {"offer_polish_for": accepted} if accepted else {}
         if not fresh_sections and not backfilled and live_choices:
-            return {"status": "BATCH_LOCATED", "errors": [], "proposed_state": state, "write_allowed": False}
+            return {"status": "BATCH_LOCATED", "errors": [], "proposed_state": state, "write_allowed": False, **offer}
         if not fresh_sections and not backfilled:
             return {"status": "ALREADY_APPROVED", "errors": [], "proposed_state": state}
         _capture_original_layout(state, chosen, root)
-        return {"status": "PROPOSED", "errors": [], "stage_notes": list(dict.fromkeys(notes)), "proposed_state": state,
+        return {"status": "PROPOSED", "errors": [], "stage_notes": list(dict.fromkeys(notes)), "proposed_state": state, **offer,
                 "write_allowed": False, "scientific_verification": False}
+    except EvidenceRequired as exc:
+        return exc.result()
     except (OSError, ValueError, KeyError, TypeError, AttributeError, UnicodeError) as exc:
         return {"status": "INVALID", "errors": [str(exc)]}
 
@@ -467,17 +577,25 @@ def _review_location(root, name):
 
 
 @contextmanager
+def _review_lock(lock):
+    try:
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError as exc:
+        raise ValueError("Another PP operation is updating this workspace") from exc
+    try:
+        os.close(fd)
+        yield
+    finally:
+        lock.unlink()
+
+
+@contextmanager
 def _review_state_write(root):
     """Serialize PP writers and keep the original Markdown bytes surrounding the JSON payload."""
     from analysis_registry import Conflict, atomic_write
 
-    lock = _review_location(root, "analysis.lock")  # Shared with the analysis registry's PROJECT.md writer.
-    try:
-        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    except FileExistsError as exc:
-        raise ValueError("Another PP operation is updating the project state") from exc
-    try:
-        os.close(fd)
+    # Shared with the analysis registry's PROJECT.md writer.
+    with _review_lock(_review_location(root, "analysis.lock")):
         path = _review_location(root, "PROJECT.md")
         original = path.read_bytes()
         header = re.match(rb"---(\r\n|\n|\r)(.*?)(?:\r\n|\n|\r)---(?:\r\n|\n|\r)", original, re.S)
@@ -494,11 +612,18 @@ def _review_state_write(root):
                 raise ValueError("Project changed during review; the decision was not saved") from exc
 
         yield commit
-    finally:
-        lock.unlink()
 
 
 def _candidate_input(root, record):
+    pasted = "source_text" in record
+    if pasted:
+        if _has_project(root):
+            raise ValueError("Use the registered manuscript and unit in an existing project")
+        if "display_text" not in record or any(k in record for k in ("source", "extraction", "unit", "artifact")):
+            raise ValueError("Pair source_text with display_text alone, without file or unit references")
+        if not isinstance(record["source_text"], str) or not record["source_text"].strip():
+            raise ValueError("source_text must contain the full pasted passage")
+        record = {**record, "source_text": text_of(record["source_text"].encode("utf-8")).strip()}
     if ("artifact" in record) == ("display_text" in record):
         raise ValueError("Supply exactly one candidate file or its complete display_text")
     if "display_text" in record:
@@ -507,10 +632,14 @@ def _candidate_input(root, record):
         data = record["display_text"].encode("utf-8")
     else:
         data, _ = snapshot(record["artifact"], root)
-    original, _, _ = _parse_candidate(data, record.get("mode"))
-    if unit_source(record, root) != original:
+    if pasted and "mode" not in record:
+        record["mode"], parts = _candidate_sections(data)
+    else:
+        parts = _parse_candidate(data, record.get("mode"))
+    original = record["source_text"] if pasted else unit_source(record, root)
+    if original != parts[0]:
         raise ValueError("The displayed original differs from the registered passage")
-    return data
+    return record, data, parts
 
 
 def _candidate_unit(root, state, record):
@@ -523,10 +652,15 @@ def _candidate_unit(root, state, record):
     unit = {k: record["unit"][k] for k in ("id", "section", "function", "closure", "spans")}
     units = state["revision"]["units"]
     matches = [u for u in units if u["id"] == unit["id"]]
-    if not matches and state.get("mode") == "local-edit":
+    if not matches:
+        inherited = [u for u in units if u.get("inherited_local") and u["spans"] == unit["spans"]]
+        if len(inherited) == 1:
+            return inherited[0]
+    if not matches and _local_scope(state):
         units.append({**unit, "status": "PENDING"})
         return units[-1]
-    if len(matches) != 1 or any(matches[0].get(k) != v for k, v in unit.items()):
+    if (len(matches) != 1 or matches[0].get("spans") != unit["spans"] or
+            (not matches[0].get("inherited_local") and any(matches[0].get(k) != v for k, v in unit.items()))):
         raise ValueError("The reviewed unit does not match the project's manuscript plan")
     return matches[0]
 
@@ -554,11 +688,63 @@ def _batch_path(root, raw):
     raise ValueError("Choose an ordinary project TXT for this editable batch")
 
 
-def _live_candidate_parts(root, unit):
-    location = unit["candidate_location"]
-    path = _batch_path(root, location["path"])
-    mode = next((k for k, labels in LABELS.items() if labels[1] == location["heading"]), None)
-    return _parse_candidate(path.read_bytes(), mode)
+def confirmed_batch_version(root, raw):
+    """Identify a saved batch. The file alone says nothing about author consent."""
+    path = _batch_path(root, raw)
+    data = path.read_bytes()
+    mode, parts = _candidate_sections(data)
+    if _has_project(root):
+        units = _candidate_project(root)["revision"]["units"]
+        matches = [unit for unit in units if unit.get("candidate_location")
+                   and _batch_path(root, unit["candidate_location"]["path"]) == path]
+        if (not matches or any(u.get("status") == "RETAINED" or u.get("last_review")
+                or u["candidate_location"]["heading"] != LABELS[mode][1] for u in matches)):
+            raise ValueError("No current batch at that location")
+        for unit in matches:
+            _located_parts(parts, unit["candidate_location"])
+    elif not re.fullmatch(r"[0-9]{5}-candidate-[a-f0-9]{16}\.txt", path.name):
+        raise ValueError("Use the saved standalone batch")
+    return path.relative_to(root).as_posix(), hashlib.sha256(data).hexdigest()
+
+
+def _blocks(text, total, anchors=None):
+    """Select complete paragraphs or named sections, never mutable character offsets."""
+    if anchors:
+        lines = text.splitlines()
+        positions = [i for i, line in enumerate(lines) if line.strip() in anchors]
+        if ([lines[i].strip() for i in positions] != anchors or not positions or positions[0] != 0):
+            raise ValueError("Check missing, duplicate or reordered headings: " + ", ".join(anchors))
+        blocks = ["\n".join(lines[a + 1:b]).strip()
+                  for a, b in zip(positions, positions[1:] + [len(lines)])]
+    elif total == 1:
+        return [text]
+    else:
+        blocks = re.split(r"\n[ \t]*\n+", text)
+    if len(blocks) != total or any(not item.strip() for item in blocks):
+        raise ValueError(f"Expected {total} distinct passages; check the paragraph boundaries")
+    return blocks
+
+
+def _located_parts(parts, location):
+    count, anchors = location.get("total", 1), location.get("anchors")
+    index = location.get("part", 1) - 1
+    before, after = (_blocks(t, count, anchors)[index] for t in parts[:2])
+    if "prior_sha256" in location and hashlib.sha256(before.encode()).hexdigest() != location["prior_sha256"]:
+        raise ValueError("The reviewed starting passage changed")
+    return before, after, parts[2]
+
+
+def _live_candidate_parts(root, unit, location=None, cache=None):
+    location = location or unit["candidate_location"]
+    try:
+        path = _batch_path(root, location["path"])
+        mode = next((k for k, labels in LABELS.items() if labels[1] == location["heading"]), None)
+        cache = {} if cache is None else cache
+        if (path, mode) not in cache:
+            cache[path, mode] = _parse_candidate(path.read_bytes(), mode)
+        return _located_parts(cache[path, mode], location)
+    except (OSError, ValueError, IndexError) as exc:
+        raise ValueError(f"{unit['id']} ({location['path']}): {exc}") from exc
 
 
 def _check_live_decision(root, state, unit, record):
@@ -569,15 +755,296 @@ def _check_live_decision(root, state, unit, record):
         raise ValueError("The decision refers to a different batch TXT")
 
 
-def save_candidate(root, record):
-    """Deliver one editable TXT per unit. Only its location is registered."""
+def _standalone_path(root, record):
+    """Recover a batch from its filename without a second copy or a registry."""
+    if "source_text" in record:
+        identity = ["source_text", record["source_text"]]
+        protected = ()
+    else:
+        source = record["source"]
+        protected = (resolve(source["path"], root), resolve(record["extraction"]["path"], root))
+        identity = [os.path.normcase(str(protected[0])), source["sha256"], record["unit"]["spans"]]
+    suffix = standalone_suffix(identity)
+    used, matches = [], []
+    for number, entry in numbered_txts(root):
+        used.append(number)
+        if entry.name[5:] == suffix:
+            matches.append(number)
+    if len(matches) > 1 or (matches and used.count(matches[0]) > 1):
+        raise ValueError("Ambiguous batch TXT or candidate number")
+    number, previous = allocate_candidate_id(used=used, revision_of=matches[0] if matches else None)
+    path = _batch_path(root, number + suffix)
+    if (record.get("candidate_id", number) != number or
+            ("batch_path" in record and _batch_path(root, record["batch_path"]) != path)):
+        raise ValueError("Use the numbered TXT for this source and passage")
+    if path in protected:
+        raise ValueError("An editable candidate cannot replace a source or its extraction")
+    return path, previous
+
+
+def _write_candidate(path, data, record, previous, *, standalone_original=None):
     from analysis_registry import Conflict, atomic_write
 
+    current = path.read_bytes() if path.exists() else None
+    if current is None and (previous or record.get("expected_sha256") is not None):
+        raise ValueError("The expected batch TXT is missing")
+    if current == data:
+        return
+    if current is not None:
+        if not previous or hashlib.sha256(current).hexdigest() != record.get("expected_sha256"):
+            raise ValueError("Read the current batch file before updating it; it may contain author edits")
+        if standalone_original is not None and _parse_candidate(current, record["mode"])[0] != standalone_original:
+            raise ValueError("The current TXT belongs to a different passage")
+    try:
+        atomic_write(path, data.decode("utf-8"), current)
+    except (Conflict, FileExistsError) as exc:
+        raise ValueError("The batch file changed while saving; reopen it before editing") from exc
+
+
+def _saved_candidate(path, data, unit_id, location, record, root, original, checked):
+    from review_evidence import passage_papers, reading_coverage
+    saved = path.read_bytes()
+    if saved != data:
+        raise ValueError("The batch TXT was changed while the candidate was being delivered")
+    checked_items, report = checked
+    if checked_items:
+        passage_papers(root, original, polished_batch=True, completed=checked_items)
+    return {"status": "CANDIDATE_SAVED", "unit": unit_id, **location, **report,
+            "reading_coverage": reading_coverage(record),
+            "sha256": hashlib.sha256(saved).hexdigest(), "display_text": saved.decode("utf-8"), "errors": []}
+
+
+def _next_path(root, state, record, section):
+    used = set(state["issued_candidate_ids"])
+    entries = numbered_txts(root)
+    occupied = {number for number, _ in entries}
+    requested = record.get("candidate_id")
+    if requested in occupied:
+        matches = [p for number, p in entries if number == requested]
+        if requested in used and len(matches) == 1 and "display_text" in record:
+            existing = _batch_path(root, matches[0].name)
+            if text_of(existing.read_bytes()) == text_of(record["display_text"].encode("utf-8")):
+                return existing
+        raise ValueError("The candidate number belongs to an existing file. Use its registered location.")
+    number, _ = allocate_candidate_id(used=list(used | occupied),
+                                      revision_of=requested if requested in used else None)
+    if requested is not None and requested != number:
+        raise ValueError("The supplied candidate ID has not been issued")
+    name = re.sub(r"[^\w-]+", "-", section).strip("-") or "candidate"
+    return _batch_path(root, f"{number}-{name}.txt")
+
+
+def _register_number(root, state, path):
+    numbered = re.match(r"^([0-9]{5})(?![0-9])", path.stem)
+    if not numbered:
+        return
+    number = numbered[1]
+    taken = [other for key, other in numbered_txts(root) if key == number]
+    taken.extend(_batch_path(root, unit[key]["path"]) for unit in state["revision"]["units"]
+                 for key in ("candidate_location", "review_location") if key in unit
+                 and re.match(number + r"(?![0-9])", Path(unit[key]["path"]).stem))
+    if any(other != path for other in taken):
+        raise ValueError("The candidate file or number belongs to a different batch")
+    if number not in state["issued_candidate_ids"]:
+        state["issued_candidate_ids"].append(number)
+
+
+def _base_text(root, state):
+    source = {"path": state["authoritative_manuscript"], "sha256": state["source_sha256"]}
+    data, digest = snapshot(source, root)
+    layout = state["revision"].get("merge_base", {})
+    if layout and (layout.get("scope") != "whole" or layout.get("source_sha256") != digest):
+        raise ValueError("Whole-text extraction belongs to a different manuscript version")
+    if Path(source["path"]).suffix.lower() in {".md", ".txt", ".markdown"}:
+        if layout and layout.get("sha256") != digest:
+            raise ValueError("Original ranges must refer to the authoritative manuscript text")
+        return text_of(data)
+    if not layout:
+        raise ValueError("Register the complete text for the original manuscript before linking passages")
+    return text_of(snapshot(layout, root)[0])
+
+
+def _check_origin(unit, loc, shown, base):
+    if "prior_sha256" in loc:
+        if loc.get("base_sha256") != hashlib.sha256(base.encode()).hexdigest():
+            raise ValueError(f"{unit['id']}: the review no longer refers to the same original passage")
+    elif shown != base:
+        raise ValueError(f"Original unit no longer matches the approved location for {unit['id']}")
+
+
+def _separate_locations(root, state, rows):
+    """If a review singles out one old paragraph, split its index only, never its TXT."""
+    flow = state["revision"]
+    layout = flow.get("merge_base", {}).get("unit_spans", {})
+    expanded = []
+    for unit in flow["units"]:
+        spans = unit.get("spans", [])
+        loc = unit.get("candidate_location")
+        selected = [r for r in rows if len(r["spans"]) == 1 and r["spans"][0] in spans]
+        if len(spans) < 2 or not loc or not selected:
+            expanded.append(unit)
+            continue
+        if "part" in loc or unit.get("review_location") or layout.get(unit["id"], spans) != spans:
+            raise ValueError(f"{unit['id']}: check the existing section boundaries before splitting")
+        before, current, _ = _live_candidate_parts(root, unit)
+        _blocks(before, len(spans))
+        _blocks(current, len(spans))
+        layout.pop(unit["id"], None)
+        for n, span in enumerate(spans, 1):
+            child = copy.deepcopy(unit)
+            row = next((r for r in selected if r["spans"] == [span]), None)
+            if row:
+                child.update({k: row[k] for k in ("id", "section", "function", "closure")})
+            else:
+                child["id"] = f"{unit['id']}.{n}"
+            child["spans"] = [span]
+            child["candidate_location"].update(part=n, total=len(spans))
+            layout[child["id"]] = [span]
+            expanded.append(child)
+    if len(set(u["id"] for u in expanded)) != len(expanded):
+        raise ValueError("The selected passage needs a distinct ID")
+    flow["units"] = expanded
+
+
+def _mapped_batch(root, state, record):
+    """Place multiple independently selectable passages in one editable delivery."""
+    rows = record.get("units")
+    if (not isinstance(rows, list) or not rows or "unit" in record or "source_text" in record
+            or ("display_text" in record) == ("artifact" in record) or type(record.get("new_batch", False)) is not bool):
+        raise ValueError("Use units and one complete batch TXT for a mapped delivery")
+    data = (record["display_text"].encode("utf-8") if "display_text" in record
+            else snapshot(record["artifact"], root)[0])
+    mode = record["mode"]
+    parts = _parse_candidate(data, mode)
+    anchors = [row.get("anchor") for row in rows]
+    if any(a is not None for a in anchors):
+        if not all(isinstance(a, str) and a.strip() == a and a and "\n" not in a for a in anchors) or len(set(anchors)) != len(rows):
+            raise ValueError("Each named passage needs its own unique heading")
+    else:
+        anchors = None
+    base = _base_text(root, state)
+    layout = state["revision"].get("merge_base", {})
+    if not all(isinstance(row.get(k), str) and row[k].strip()
+               for row in rows for k in ("id", "section", "function", "closure")):
+        raise ValueError("Each logical unit needs id, section, function and closure")
+    if record["extraction"].get("source_sha256") != state["source_sha256"] or text_of(snapshot(record["extraction"], root)[0]) != base:
+        raise ValueError("Use the verified full text for each original position")
+    if layout and record["extraction"]["sha256"] != layout["sha256"]:
+        raise ValueError("Use the original verified extraction for paragraph coordinates")
+    if record.get("new_batch"):
+        _separate_locations(root, state, rows)
+    planned = [_candidate_unit(root, state, {**record, "unit": row}) for row in rows]
+    ids = [p["id"] for p in planned]
+    if len(set(ids)) != len(ids):
+        raise ValueError("Each passage must have a distinct source unit")
+    ranges = sorted((a, b) for u in state["revision"]["units"] if u["id"] in ids or
+                    u.get("candidate_location") or u.get("review_location") for a, b in u["spans"])
+    if any(b > c for (_, b), (c, _) in zip(ranges, ranges[1:])):
+        raise ValueError("The registered batches overlap in the source")
+    fresh = record.get("new_batch", False)
+    supplied = record.get("batch_path") or record.get("artifact", {}).get("path")
+    requested = _batch_path(root, supplied) if supplied else None
+    def editing_key(unit):
+        review = unit.get("review_location")
+        if requested and review and _batch_path(root, review["path"]) == requested:
+            return "review_location"
+        return "candidate_location"
+
+    existing = [u[editing_key(u)] for u in planned if u.get(editing_key(u))]
+    prior = None if fresh or not existing else existing[0]
+    if prior:
+        path = _batch_path(root, prior["path"])
+        if supplied is not None and path != _batch_path(root, supplied):
+            raise ValueError("Edit this batch in its registered TXT")
+    else:
+        path = _batch_path(root, supplied) if supplied else _next_path(root, state, record, rows[0]["section"])
+        for other in state["revision"]["units"]:
+            if any(_batch_path(root, other[k]["path"]) == path for k in ("candidate_location", "review_location") if k in other):
+                raise ValueError("Use a separate file for the explicitly requested review batch")
+    protected = [state["authoritative_manuscript"], record["extraction"]["path"], layout.get("path")]
+    protected.extend(s.get("path") for s in state["sources"])
+    if any(p and resolve(p, root) == path for p in protected):
+        raise ValueError("An editable candidate cannot replace a source or its extraction")
+    _register_number(root, state, path)
+    location = {"path": path.relative_to(root).as_posix(), "heading": LABELS[mode][1]}
+    if prior:
+        if prior["heading"] != location["heading"] or any(loc["path"] != prior["path"] for loc in existing):
+            raise ValueError("The named passages must belong to one existing TXT")
+        anchors = prior.get("anchors")
+        registered = {loc.get("part", 1) for loc in existing}
+        total = prior.get("total", 1)
+        current = _parse_candidate(path.read_bytes(), mode)
+        if current[0] != parts[0]:
+            raise ValueError("Keep the original sections unchanged when updating a batch")
+        old_blocks = _blocks(current[1], total, anchors)
+        changed_blocks = _blocks(parts[1], total, anchors)
+        if any(old_blocks[i] != changed_blocks[i] for i in range(total) if i + 1 not in registered):
+            raise ValueError("An unselected or superseded section in the existing batch was changed")
+    if anchors:
+        location["anchors"] = anchors
+    cache = {}
+    for index, unit in enumerate(planned, 1):
+        uid = unit["id"]
+        old = unit.get(editing_key(unit))
+        if prior and (not old or (rows[index-1].get("anchor") and
+                (not anchors or anchors[old["part"] - 1] != rows[index-1]["anchor"]))):
+            raise ValueError(f"{uid}: keep the registered section in its existing batch")
+        loc = old if prior else dict(location, part=index, total=len(rows))
+        shown, _, _ = _located_parts(parts, loc)
+        if unit.get("approval_binding"):
+            raise ValueError(f"{uid}: resolve the previous version-bound approval first")
+        origin = passage_at_spans(base, unit["spans"])
+        if layout and layout["unit_spans"].setdefault(uid, unit["spans"]) != unit["spans"]:
+            raise ValueError(f"{uid}: inconsistent source coordinates")
+        if fresh and old:
+            if unit.get("review_location"):
+                raise ValueError(f"{uid}: resolve the open review first")
+            before, current, _ = _live_candidate_parts(root, unit, cache=cache)
+            _check_origin(unit, old, before, origin)
+            expected = origin if unit["status"] == "RETAINED" else current
+            if shown != expected:
+                raise ValueError(f"{uid}: start this review with the latest selected passage")
+            loc.update(prior_sha256=hashlib.sha256(shown.encode()).hexdigest(),
+                       base_sha256=hashlib.sha256(origin.encode()).hexdigest())
+            unit["review_location"] = loc
+        elif prior:
+            _check_origin(unit, old, shown, origin)
+        else:
+            _check_origin(unit, loc, shown, origin)
+            unit["candidate_location"] = loc
+    errors = validate_revision_locations(state, root)
+    if errors:
+        raise ValueError("; ".join(errors))
+    issues = {item for u in planned + rows for item in u.get("evidence_issues", [])}
+    checked = _check_delivery(record, parts, {"evidence_issues": sorted(issues), "candidate_location": location}, root)
+    return path, data, parts, ids, location, prior, checked
+
+
+def save_candidate(root, record):
+    """Deliver one verified editable TXT. Register its location only in an existing project."""
     root = Path(root).resolve()
-    data = _candidate_input(root, record)
+    if "units" in record or "new_batch" in record:
+        with _review_state_write(root) as commit:
+            state = _candidate_project(root)
+            path, data, parts, ids, location, prior, checked = _mapped_batch(root, state, record)
+            _write_candidate(path, data, record, prior)
+            commit(state)
+            return _saved_candidate(path, data, ids, location, record, root, parts[0], checked)
+    record, data, parts = _candidate_input(root, record)
+    if not _has_project(root):
+        checked = _check_delivery(record, parts, None, root)
+        with _review_lock(root / ".pp-candidate.lock"):
+            if _has_project(root):
+                raise ValueError("Project initialized during delivery; retry against its current state")
+            path, previous = _standalone_path(root, record)
+            _write_candidate(path, data, record, previous, standalone_original=parts[0])
+            location = {"path": path.name, "heading": LABELS[record["mode"]][1]}
+            unit_id = path.stem if "source_text" in record else record["unit"]["id"]
+            return _saved_candidate(path, data, unit_id, location, record, root, parts[0], checked)
     with _review_state_write(root) as commit:
-        state = load_project(root)
+        state = _candidate_project(root)
         unit = _candidate_unit(root, state, record)
+        checked = _check_delivery(record, parts, unit, root)
         previous = unit.get("candidate_location")
         supplied = record.get("batch_path")
         artifact = record.get("artifact", {}).get("path")
@@ -589,64 +1056,143 @@ def save_candidate(root, record):
                 raise ValueError("Edit this batch in its registered TXT")
         else:
             if supplied is None:
-                used = state["issued_candidate_ids"]
-                requested = record.get("candidate_id")
-                if requested in used:
-                    number, _ = allocate_candidate_id(used=used, revision_of=requested)
-                else:
-                    number, _ = allocate_candidate_id(used=used)
-                    if requested is not None and requested != number:
-                        raise ValueError("The supplied candidate ID has not been issued")
-                name = re.sub(r"[^\w-]+", "-", unit["section"]).strip("-") or "candidate"
-                supplied = f"{number}-{name}.txt"
+                supplied = _next_path(root, state, record, unit["section"]).as_posix()
             path = _batch_path(root, supplied)
+            if record.get("candidate_id") and path.is_file() and not artifact:
+                # Reuse the original bytes (including Windows line endings) for an exact text match.
+                actual = path.read_bytes()
+                if text_of(actual) == text_of(data):
+                    data = actual
         location = {"path": path.relative_to(root).as_posix(), "heading": LABELS[record["mode"]][1]}
         if previous and previous != location:
             raise ValueError("The registered batch file or revised-text heading changed")
         protected = [record["extraction"]["path"], state["authoritative_manuscript"]]
+        layout = state["revision"].get("merge_base")
+        if layout:
+            protected.append(layout["path"])
+            if record["extraction"]["sha256"] != layout["sha256"] or layout["unit_spans"].setdefault(unit["id"], unit["spans"]) != unit["spans"]:
+                raise ValueError("Use the original verified extraction and source coordinates")
         protected.extend(s["path"] for s in state.get("sources", []) if s.get("path"))
         if any(resolve(p, root) == path for p in protected):
             raise ValueError("An editable candidate cannot replace a project source or its extraction")
-        numbered = re.match(r"^(\d{5})(?!\d)", path.stem)
+        _register_number(root, state, path)
         for other in state["revision"]["units"]:
+            if other.get("review_location") and _batch_path(root, other["review_location"]["path"]) == path:
+                raise ValueError("The candidate file belongs to an existing review")
             located = other.get("candidate_location")
             if not located or other is unit:
                 continue
             other_path = _batch_path(root, located["path"])
-            if other_path == path or (numbered and re.match(numbered[1] + r"(?!\d)", other_path.stem)):
+            if other_path == path:
                 raise ValueError("The candidate file or number belongs to a different batch")
             if any(a < d and c < b for a, b in unit["spans"] for c, d in other["spans"]):
                 raise ValueError("The registered batches overlap in the source")
-        if numbered and numbered[1] not in state["issued_candidate_ids"]:
-            state["issued_candidate_ids"].append(numbered[1])
-
-        current = path.read_bytes() if path.exists() else None
-        if previous and current is None:
-            raise ValueError("The registered batch TXT is missing")
-        if current != data:
-            if current is not None and (not previous or
-                    hashlib.sha256(current).hexdigest() != record.get("expected_sha256")):
-                raise ValueError("Read the current batch file before updating it; it may contain author edits")
-            try:
-                atomic_write(path, data.decode("utf-8"), current)
-            except (Conflict, FileExistsError) as exc:
-                raise ValueError("The batch file changed while saving; reopen it before editing") from exc
+        _write_candidate(path, data, record, previous)
         if not previous:
             unit["candidate_location"] = location
             commit(state)
-        saved = path.read_bytes()
-        if saved != data:
-            raise ValueError("The batch TXT was changed while the candidate was being delivered")
-        return {"status": "CANDIDATE_SAVED", "unit": unit["id"], **location,
-                "sha256": hashlib.sha256(saved).hexdigest(), "display_text": text_of(saved), "errors": []}
+        return _saved_candidate(path, data, unit["id"], location, record, root, parts[0], checked)
+
+
+def _active_text(root, state, unit, base):
+    spans = state["revision"].get("merge_base", {}).get("unit_spans", {}).get(unit["id"], unit["spans"])
+    original = passage_at_spans(base, spans)
+    if unit["status"] == "RETAINED":
+        return original
+    before, current, _ = _live_candidate_parts(root, unit)
+    _check_origin(unit, unit["candidate_location"], before, original)
+    return current
+
+
+def _save_live_decision(root, record, intent, response):
+    """A decision follows an existing passage, without freezing or copying its text."""
+    root = Path(root).resolve()
+    if not isinstance(response, str) or not response.strip():
+        raise ValueError("The author's actual response is required")
+    choices = record.get("decisions") if intent == "BATCH" else [{"intent": intent, "record": record}]
+    if not isinstance(choices, list) or not choices:
+        raise ValueError("A decision needs a selection")
+    with _review_state_write(root) as commit:
+        state = _candidate_project(root)
+        base = _base_text(root, state)
+        plan = state["revision"]["units"]
+        changed = {}
+        for choice in choices:
+            item, action = choice["record"], choice["intent"]
+            uid = item["unit"]
+            if isinstance(uid, dict):
+                uid = _candidate_unit(root, state, item)["id"]
+            found = [u for u in plan if u["id"] == uid]
+            if len(found) != 1 or uid in changed:
+                raise ValueError("Each choice must name one distinct registered passage")
+            unit = found[0]
+            path = _batch_path(root, item["artifact"]["path"])
+            data, _ = snapshot(item["artifact"], root)
+            keys = [k for k in ("candidate_location", "review_location")
+                    if k in unit and _batch_path(root, unit[k]["path"]) == path]
+            if len(keys) != 1:
+                raise ValueError(f"{uid}: select the exact registered batch TXT")
+            key = keys[0]
+            loc = unit[key]
+            mode, parts = _candidate_sections(data)
+            if LABELS[mode][1] != loc["heading"]:
+                raise ValueError(f"{uid}: the revision heading changed")
+            before, _, _ = _located_parts(parts, loc)
+            spans = state["revision"].get("merge_base", {}).get("unit_spans", {}).get(uid, unit["spans"])
+            _check_origin(unit, loc, before, passage_at_spans(base, spans))
+            if action in {"APPROVE_CURRENT", "RETAIN_CURRENT"}:
+                if key == "review_location":
+                    if _active_text(root, state, unit, base) != before:
+                        raise ValueError(f"{uid}: the author's previous TXT changed since this review")
+                    if action == "APPROVE_CURRENT":
+                        unit["candidate_location"] = loc
+                    elif unit["status"] != "RETAINED":
+                        # Keeping a review's starting text means keeping the previous live pointer.
+                        action = "APPROVE_CURRENT"
+                for old in state.get("approved_decisions") or []:
+                    if (isinstance(old, dict) and old.get("unit_id") == uid
+                            and old.get("status") in ACCEPTED and old.get("path")):
+                        old["status"] = "SUPERSEDED"
+                unit.pop("review_location", None)
+                unit.pop("last_review", None)
+                unit.update(status="APPROVED" if action == "APPROVE_CURRENT" else "RETAINED",
+                            source_sha256=state["source_sha256"], author_response=response, live_choice=True)
+            elif action in {"REJECT", "DEFER", "PARTIAL"}:
+                if key == "review_location":
+                    if action == "REJECT":
+                        unit.pop("review_location")
+                    unit["review_response"] = {"intent": action, "author_response": response}
+                else:
+                    unit.pop("live_choice", None)
+                    unit.update(status="PENDING", last_review={"intent": action, "author_response": response})
+            else:
+                raise ValueError("Use an explicit decision for the indicated passage")
+            changed[uid] = choice["intent"]
+        state["revision"].pop("merge_approval", None)
+        errors = validate_revision_locations(state, root)
+        if errors:
+            raise ValueError("; ".join(errors))
+        commit(state)
+        if load_project(root)["revision"] != state["revision"]:
+            raise ValueError("The updated manuscript locations could not be read back")
+        return {"status": "CHOICE_RECORDED", "choices": changed, "errors": [],
+                "offer_polish_for": [uid for uid, action in changed.items() if action == "APPROVE_CURRENT"]}
 
 
 def read_adopted(root, unit_id):
     """Read the committed selection and recover its text from the verified review artifact."""
-    flow = load_project(root)["revision"]
+    root = Path(root).resolve()
+    state = load_project(root)
+    flow = state["revision"]
     matches = [unit for unit in flow["units"] if unit["id"] == unit_id]
     if len(matches) == 1 and matches[0].get("candidate_location"):
-        raise ValueError("This batch uses its editable TXT. Its current revision is identified by candidate_location")
+        unit = matches[0]
+        errors = validate_revision_locations(state, root)
+        if errors or not unit.get("live_choice"):
+            raise ValueError("; ".join(errors) or "This editable batch has no recorded choice")
+        return {"status": unit["status"], "unit": unit_id, "location": unit["candidate_location"],
+                "text": _active_text(root, state, unit, _base_text(root, state)),
+                "author_response": unit["author_response"], "errors": []}
     if len(matches) != 1 or matches[0].get("status") not in ACCEPTED:
         raise ValueError("This unit has no saved adoption")
     unit = matches[0]
@@ -882,6 +1428,28 @@ def write_merged_docx(stream, source_bytes, base_text, edits):
         raise ValueError(f"Cannot export the original Word package: {exc}") from exc
 
 
+def _replacement_edits(text, spans, picked, uid, *, live_word=False):
+    """A non-contiguous batch cannot delete the text between its ranges."""
+    separated = any(text[s[1]:t[0]].strip() for s, t in zip(spans, spans[1:]))
+    try:
+        replacements = _blocks(picked, len(spans)) if separated else [picked]
+    except ValueError as exc:
+        raise ValueError(f"{uid}: {exc}") from exc
+    ranges = spans if separated else [(spans[0][0], spans[-1][1])]
+    for (start, end), new in zip(ranges, replacements, strict=True):
+        segment = text[start:end]
+        if not segment.strip():
+            raise ValueError(f"Cannot place a revision into a blank unit: {uid}")
+        if live_word:
+            separators = re.findall(r"\n+", segment.strip())
+            paragraphs = re.split(r"\n+", new)
+            if len(separators) == len(paragraphs) - 1:
+                new = paragraphs[0] + "".join(sep + p for sep, p in zip(separators, paragraphs[1:]))
+        start += len(segment) - len(segment.lstrip())
+        end -= len(segment) - len(segment.rstrip())
+        yield start, end, new
+
+
 def _final_body_budget(root, state, base, base_hash, parts, choices):
     """Count the assembled passages in the author's actual journal counting file."""
     budget = state["body_budget"]
@@ -909,13 +1477,7 @@ def _final_body_budget(root, state, base, base_hash, parts, choices):
         if current == selected:
             patches.extend((a, b, counted[a:b]) for a, b in spans)
             continue
-        if any(counted[left[1]:right[0]].strip() for left, right in zip(spans, spans[1:])):
-            raise ValueError(f"Verify the separated counting-file ranges for {unit['id']}")
-        start, end = spans[0][0], spans[-1][1]
-        segment = counted[start:end]
-        start += len(segment) - len(segment.lstrip())
-        end -= len(segment) - len(segment.rstrip())
-        patches.append((start, end, selected))
+        patches.extend(_replacement_edits(counted, spans, selected, unit["id"]))
     patches.sort()
     if any(left[1] > right[0] for left, right in zip(patches, patches[1:])):
         raise ValueError("The registered passages overlap in the journal counting file")
@@ -931,6 +1493,9 @@ def _final_body_budget(root, state, base, base_hash, parts, choices):
 
 def _merge_view(root, state, request):
     """Bind units in plan order and assemble only the text covered by the request."""
+    errors = validate_revision_locations(state, Path(root).resolve())
+    if errors:
+        raise ValueError("; ".join(errors))
     if resolve(state["project_root"], root) != Path(root).resolve():
         raise ValueError("Merge authorization belongs to a different project")
     if not isinstance(request, dict) or set(request) - {"scope", "units", "original_units", "keep_unmapped_original", "output"}:
@@ -991,7 +1556,7 @@ def _merge_view(root, state, request):
     whole_text = base_text
     chunks = []
     edits = []
-    occupied = []
+    occupied, cache = [], {}
     for unit in plan:
         uid = unit["id"]
         if uid not in selected:
@@ -1008,7 +1573,7 @@ def _merge_view(root, state, request):
             part["decision_at_merge"] = [unit.get("status"), unit.get("approved_artifact_sha256")]
             picked = None
         elif choice == "LIVE":
-            before, picked, _ = _live_candidate_parts(root, unit)
+            before, picked, _ = _live_candidate_parts(root, unit, cache=cache)
             part["candidate_location"] = unit["candidate_location"]
         else:
             if (choice not in ACCEPTED or not isinstance(unit.get("author_response"), str) or not unit["author_response"].strip() or
@@ -1038,30 +1603,18 @@ def _merge_view(root, state, request):
             original = passage_at_spans(whole_text, spans)
             if on_base and spans != binding["unit"]["spans"]:
                 raise ValueError(f"Original unit no longer matches the approved location for {uid}")
-            if (on_base or is_word or choice == "LIVE") and choice != "ORIGINAL" and before != original:
+            if choice == "LIVE":
+                _check_origin(unit, unit["candidate_location"], before, original)
+            elif (on_base or is_word) and choice != "ORIGINAL" and before != original:
                 raise ValueError(f"Original unit no longer matches the approved location for {uid}")
             part["spans"] = spans
             if choice == "ORIGINAL":
                 picked = original
             if scope == "whole" and picked != original:
-                # Keep text between separated spans (e.g. a table or another unit).
-                if any(whole_text[s[1]:t[0]].strip() for s, t in zip(spans, spans[1:])):
-                    raise ValueError(f"Discontinuous unit {uid} needs separate mapped replacements for whole output")
-                start, end = spans[0][0], spans[-1][1]
-                occupied.append((start, end))
-                segment = whole_text[start:end]
-                if not segment.strip():
-                    raise ValueError(f"Cannot place a revision into a blank unit: {uid}")
-                if is_word and choice == "LIVE":
-                    # Blank lines in the review TXT can separate the same Word paragraphs.
-                    separators = re.findall(r"\n+", segment.strip())
-                    new_paragraphs = re.split(r"\n+", picked)
-                    if len(separators) == len(new_paragraphs) - 1:
-                        picked = new_paragraphs[0] + "".join(
-                            sep + p for sep, p in zip(separators, new_paragraphs[1:]))
-                start += len(segment) - len(segment.lstrip())
-                end -= len(segment) - len(segment.rstrip())
-                edits.append((start, end, picked))
+                for start, end, text in _replacement_edits(whole_text, spans, picked, uid,
+                                                          live_word=is_word and choice == "LIVE"):
+                    occupied.append((start, end))
+                    edits.append((start, end, text))
             else:
                 occupied.extend((a, b) for a, b in spans)
         part["text_sha256"] = hashlib.sha256(picked.encode("utf-8")).hexdigest()
@@ -1223,7 +1776,7 @@ def main(argv=None):
     parser.add_argument("command", choices=["candidate", "preflight", "stage", "decision", "sync"])
     parser.add_argument("--project-root", default=".")
     parser.add_argument("--record", help="JSON path or - for stdin")
-    parser.add_argument("--save", action="store_true", help="Register a batch TXT or save scoped merge authorization")
+    parser.add_argument("--save", action="store_true", help="Save a batch TXT, an author choice or a scoped merge authorization")
     parser.add_argument("--unit", help="Unit to retrieve with decision --intent READ_ADOPTED")
     parser.add_argument("--intent")
     parser.add_argument("--section")
@@ -1235,8 +1788,10 @@ def main(argv=None):
     try:
         reading_decision = args.command == "decision" and args.intent == "READ_ADOPTED"
         authorizing = args.command == "decision" and args.intent == "AUTHORIZE_MERGE"
-        if args.save and args.command != "candidate" and not authorizing:
-            raise ValueError("--save registers a batch TXT or a scoped merge authorization")
+        choosing = args.command == "decision" and args.intent in {
+            "APPROVE_CURRENT", "RETAIN_CURRENT", "BATCH", "PARTIAL", "DEFER", "REJECT"}
+        if args.save and args.command != "candidate" and not (authorizing or choosing):
+            raise ValueError("--save registers a batch TXT, author choice or a scoped merge authorization")
         if args.unit is not None and not reading_decision:
             raise ValueError("--unit is used to retrieve an adoption")
         if args.author_prompt is not None and (args.command != "decision" or args.intent != "AUTHORIZE_MERGE"):
@@ -1270,8 +1825,12 @@ def main(argv=None):
                 if any((args.intent, args.author_response, args.section, args.explicit_stage_request)):
                     raise ValueError("Saving a candidate does not record an author decision")
                 result = save_candidate(root, record)
-            elif args.command == "candidate": result = {"errors": validate_candidate(record, root)}
+            elif args.command == "candidate":
+                report = _validate_delivery(record, root)
+                result = {"status": "CHECKED_ONLY", "errors": [], **report}
             elif args.command == "sync": result = sync_status(record, root)
+            elif choosing and args.save:
+                result = _save_live_decision(root, record, args.intent, args.author_response)
             elif authorizing and args.save:
                 with _review_state_write(root) as commit:
                     result = authorize_merge(root, record, args.author_response, args.author_prompt)
@@ -1286,6 +1845,9 @@ def main(argv=None):
         result.update(read_only=not args.save and "output" not in result, scientific_verification=False)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 1 if result.get("errors") else 0
+    except EvidenceRequired as exc:
+        print(json.dumps(exc.result(), ensure_ascii=False))
+        return 1
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         print(json.dumps({"errors": [str(exc)], "read_only": not args.save}, ensure_ascii=False))
         return 2

@@ -3,6 +3,8 @@
 import argparse
 import json
 import re
+import sqlite3
+import sys
 import time
 import xml.etree.ElementTree as ET
 from datetime import date, datetime, timezone
@@ -311,11 +313,12 @@ def jats_paragraphs(node, path=(), section_id=None):
 def europepmc_passages(pmcid, *, section, phrase, limit):
     pmcid = pmcid.strip().upper()
     section = (section or "").strip()
-    phrase = " ".join((phrase or "").split())
+    terms = [phrase] if isinstance(phrase, str) else phrase or []
+    phrases = [" ".join(term.split()) for term in terms if term.strip()]
     rows = 2 if limit is None else limit
     out = {**result_envelope("Europe PMC"), "pmcid": pmcid, "passages": []}
-    if (not re.fullmatch(r"PMC[1-9][0-9]*", pmcid) or not (section or phrase)
-            or len(phrase) > PASSAGE_MAX_CHARS or not 1 <= rows <= 5):
+    if (not re.fullmatch(r"PMC[1-9][0-9]*", pmcid) or not (section or phrases)
+            or any(len(term) > PASSAGE_MAX_CHARS for term in phrases) or not 1 <= rows <= 5):
         return {**out, "status": "invalid_input", "detail": "Choose a PMCID, section or short phrase, and limit 1 to 5."}
     url = f"{EUROPEPMC}/{pmcid}/fullTextXML"
     out.update(request_url=url, url=f"https://europepmc.org/articles/{pmcid}")
@@ -343,32 +346,37 @@ def europepmc_passages(pmcid, *, section, phrase, limit):
         if not found_ids:
             raise ValueError("Cannot verify the PMCID of the article body.")
         out.update(doi=ids.get("doi"), access_level="full_text_excerpt")
-        pattern = re.compile(re.escape(phrase), re.IGNORECASE) if phrase else None
+        alternatives = "|".join(re.escape(term) for term in sorted(phrases, key=len, reverse=True))
+        pattern = re.compile(alternatives, re.IGNORECASE) if alternatives else None
         total = 0
         for number, (path, sec_id, para_id, text) in enumerate(jats_paragraphs(body), start=1):
             if not text or (section and section.casefold() not in " / ".join(path).casefold()):
                 continue
-            match = pattern.search(text) if pattern else None
-            if pattern and not match:
-                continue
-            total += 1
-            if len(out["passages"]) >= rows:
-                continue
-            left = max(0, match.start() - (PASSAGE_MAX_CHARS - len(match.group())) // 2) if match else 0
-            left = min(left, max(0, len(text) - PASSAGE_MAX_CHARS))
-            right = min(len(text), left + PASSAGE_MAX_CHARS)
-            if left and not text[left-1].isspace():
-                space = text.find(" ", left, match.start() if match else right)
-                if space != -1:
-                    left = space + 1
-            if right < len(text) and not text[right].isspace():
-                space = text.rfind(" ", match.end() if match else left, right)
-                if space != -1:
-                    right = space
-            segment = text[left:right]
-            out["passages"].append({"section_path": list(path), "section_id": sec_id, "paragraph_id": para_id,
-                                    "body_paragraph": number, "text": segment, "text_start": left,
-                                    "text_truncated": len(segment) < len(text)})
+            covered = 0
+            for match in pattern.finditer(text) if pattern else (None,):
+                if match and match.end() <= covered:
+                    continue
+                total += 1
+                left = match.start() - (PASSAGE_MAX_CHARS - len(match.group())) // 2 if match else 0
+                left = max(0, min(left, len(text) - PASSAGE_MAX_CHARS))
+                if covered:  # Avoid repeating context, keeping a phrase spanning the cut intact.
+                    left = max(left, min(covered, match.start()))
+                right = min(len(text), left + PASSAGE_MAX_CHARS)
+                if left and not text[left-1].isspace():
+                    space = text.find(" ", left, match.start() if match else right)
+                    if space != -1:
+                        left = space + 1
+                if right < len(text) and not text[right].isspace():
+                    space = text.rfind(" ", match.end() if match else left, right)
+                    if space != -1:
+                        right = space
+                if len(out["passages"]) < rows:
+                    out["passages"].append({"section_path": list(path), "section_id": sec_id, "paragraph_id": para_id,
+                                            "body_paragraph": number, "text": text[left:right], "text_start": left,
+                                            "text_truncated": right - left < len(text)})
+                if len(phrases) < 2 or right == len(text):
+                    break
+                covered = right
         return {**out, "status": "passages" if total else "no_passage",
                 "total_matches": total, "truncated": total > len(out["passages"])}
     except HTTPError as exc:
@@ -631,7 +639,7 @@ def query_openalex(query=None, doi=None, direction=None, limit=None, *, from_dat
 def candidate_preview(result, query):
     summary = {key: result[key] for key in (
         "source", "status", "origin", "reading_status", "retrieved_at", "limit", "returned",
-        "total_results", "truncated", "from_date", "to_date", "sort", "direction", "warnings") if key in result}
+        "total_results", "truncated", "from_date", "to_date", "sort", "direction", "warnings", "paper_ids") if key in result}
     summary["preview_only"] = True
     if query:
         summary["query"] = query
@@ -647,6 +655,43 @@ def candidate_preview(result, query):
             compact["first_author"] = authors[0]
         summary["records"].append(compact)
     return summary
+
+
+def paper_ids(records):
+    """Collapse exact paper identities in this window. Never fold arXiv into its journal article."""
+    from literature_library import citation_ids
+
+    identifiers = [citation_ids(row) for row in records]
+    by_id = {}
+    for ids in identifiers:
+        if "doi" in ids and "arxiv_id" not in ids:
+            for name in ("pmid", "pmcid"):
+                if name in ids:
+                    by_id.setdefault((name, ids[name]), set()).add(ids["doi"])
+    papers = {}
+    for row, ids in zip(records, identifiers):
+        if "arxiv_id" in ids:
+            key = "arxiv:" + ids["arxiv_id"]
+        elif "doi" in ids:
+            key = ids["doi"]
+        elif ids:
+            linked = set().union(*(by_id.get(item, set()) for item in ids.items()))
+            name, value = next(iter(ids.items()))
+            key = linked.pop() if len(linked) == 1 else f"{name}:{value}"
+        else:
+            key = row.get("source_id") or row.get("openalex_id") or row.get("url")
+        if not key:
+            raise ValueError("Missing a stable identifier for a returned paper.")
+        papers[key] = None
+    return list(papers)
+
+
+def lookup_ids(result):
+    """Use the returned window, including the available part of a partial response."""
+    status = result["status"]
+    if status in ("matched", "candidates", "partial"):
+        return paper_ids(result["records"])
+    return paper_ids([result]) if status == "passages" else []
 
 
 def main(argv=None):
@@ -667,9 +712,47 @@ def main(argv=None):
     parser.add_argument("--to-date", help="Inclusive upper date (YYYY-MM-DD); initial submission for arXiv")
     parser.add_argument("--sort", choices=("newest",), help="Order by latest publication date")
     parser.add_argument("--section", help="Europe PMC full-text section title")
-    parser.add_argument("--passage-query", "--phrase", help="Words to locate in Europe PMC full text")
+    parser.add_argument("--passage-query", "--phrase", action="append",
+                        help="Locate a literal phrase in Europe PMC full text; repeat for alternatives")
     parser.add_argument("--brief", action="store_true", help="Compact metadata for candidate screening")
+    binding = parser.add_mutually_exclusive_group()
+    binding.add_argument("--passage-key", help="Local key from review_evidence.py --bind-passage; no manuscript input")
+    binding.add_argument("--for-passage", action="store_true",
+                         help="Legacy binding from UTF-8 stdin; prefer --passage-key")
+    parser.add_argument("--issue", help="Local evidence issue_id for a bound lookup, including no matches")
+    parser.add_argument("--project-root", default=".", help="Working directory used by candidate --save")
     args = parser.parse_args(argv)
+    bound = args.for_passage or args.passage_key is not None
+    if args.issue is not None and (not bound or not args.issue.strip()):
+        parser.error("--issue requires a nonempty ID and --passage-key or --for-passage")
+    if bound:
+        from review_evidence import passage_papers
+    passage = None
+    if args.passage_key is not None:
+        # Reject stale or foreign bindings before any network call. Only public
+        # bibliographic fields below are passed to the selected database.
+        if not re.fullmatch(r"[a-f0-9]{64}", args.passage_key):
+            print(json.dumps({"status": "invalid_input", "detail": "Invalid local passage key."}))
+            return 2
+        public = (args.query, args.doi, args.pmid, args.pmcid, args.arxiv_id, args.section,
+                  *(args.passage_query or []))
+        if any(args.passage_key in unquote(value).casefold() for value in public if value):
+            print(json.dumps({"status": "invalid_input", "detail": "Keep the local passage key out of search terms."}))
+            return 2
+        try:
+            passage_papers(args.project_root, passage_key=args.passage_key)
+        except (sqlite3.Error, OSError, ValueError) as exc:
+            print(json.dumps({"status": "registration_error", "detail": str(exc)}))
+            return 2
+    elif args.for_passage:
+        if hasattr(sys.stdin, "reconfigure"):
+            sys.stdin.reconfigure(encoding="utf-8-sig")
+        passage = sys.stdin.read().strip()
+        if not passage:
+            print(json.dumps({"status": "invalid_input", "detail": "Missing original passage on stdin."}))
+            return 2
+    if args.passage_query and len(args.passage_query) == 1:
+        args.passage_query = args.passage_query[0]
     options = {"from_date": args.from_date, "to_date": args.to_date, "sort": args.sort}
     if args.pmid is not None and args.source != "pubmed":
         result = {**result_envelope(labels[args.source]), "status": "invalid_input",
@@ -697,8 +780,20 @@ def main(argv=None):
         result = query_arxiv(query=args.query, arxiv_id=args.arxiv_id, limit=args.limit, **options)
     else:
         result = query_crossref(args.query, args.doi, args.limit, **options)
+    found = result["status"] in ("matched", "candidates", "passages") or (
+        result["status"] == "partial" and bool(result.get("records")))
+    if bound and (found or (args.issue and result["status"] != "invalid_input")):
+        try:
+            ids = lookup_ids(result)
+            passage_papers(args.project_root, passage, passage_key=args.passage_key, register=ids, issue=args.issue)
+            result["paper_ids"] = ids
+        except (sqlite3.Error, OSError, ValueError) as exc:
+            print(json.dumps({"status": "registration_error", "detail": str(exc)}))
+            return 2
     if args.brief and result["status"] == "candidates":
         result = candidate_preview(result, args.query)
+    if args.issue and result["status"] != "invalid_input":
+        result["issue_id"] = args.issue.strip()
     print(json.dumps(result, ensure_ascii=True, separators=(",", ":") if result.get("preview_only") else None))
     return 0 if result["status"] in ("matched", "candidates", "not_found", "seed_not_found",
                                       "passages", "no_passage", "fulltext_unavailable") else 2

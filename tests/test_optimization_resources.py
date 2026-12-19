@@ -8,10 +8,81 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import load_skill_resources as loader
+import resource_stages
 
 
 class OptimizationResourceTests(unittest.TestCase):
-    def test_reviewer_discussion_bundle_loads_in_one_call_and_polish_stays_narrow(self):
+    def test_retrieval_to_pasted_delivery_example_is_available_only_for_ordinary_work(self):
+        def instructions(task):
+            return loader.render_text(loader.load_skill_resources(skill="manuscript-writing",
+                selectors=["axes.task." + task, "shared_loads.candidate_format"]))
+        ordinary, wording = (instructions(task) for task in ("local-edit", "confirmed-polish"))
+        for field in ("source_text", "--record -", "display_text"):
+            self.assertIn(field, ordinary)
+        self.assertNotIn("--for-passage", ordinary)
+        for field in ("--bind-passage", "--passage-key", "--issue", "paper_ids", '"hits"', '"revised_span"', '"access_level"', '"citation_use"',
+                      "removed_citations", "still depends"):
+            self.assertIn(field, ordinary)
+            self.assertNotIn(field, wording)
+
+    def test_unfinished_inference_handoff_stays_in_existing_literature_support(self):
+        group = loader.load_skill_resources(skill="manuscript-writing",
+            selectors=["conditional_loads.literature_support"])
+        support = next(r.content for r in group.resources if r.relative_path.endswith("/literature-support.md"))
+        self.assertNotIn("If support falls short, offer a testable prediction", support)
+        for cue in ("ask the author", "what each supports", "revise that sentence", "unverified leads"):
+            self.assertIn(cue, support)
+        for task in ("confirmed-polish", "translation"):
+            language = loader.load_skill_resources(skill="manuscript-writing", selectors=["axes.task." + task])
+            self.assertNotIn("revise that sentence", loader.render_text(language))
+
+    def test_revision_tasks_include_the_full_literature_group_even_without_a_section(self):
+        skill = "manuscript-writing"
+        literature = "conditional_loads.literature_support"
+        complete = loader.load_skill_resources(skill=skill, selectors=[literature])
+        self.assertTrue({"paragraph-logic.md", "literature-support.md", "external-evidence.md", "evidence-note.md"}
+                        <= {Path(r.relative_path).name for r in complete.resources})
+        for term in ("evidence_review", "evidence_issues", "observed_support", "coverage_limit"):
+            self.assertIn(term, loader.render_text(complete))
+        for task in ("local-edit", "section-rewrite", "full-manuscript"):
+            for section in (None, "abstract", "introduction", "results", "discussion"):
+                with self.subTest(task=task, section=section):
+                    keys = ([f"axes.section.{section}"] if section else []) + [f"axes.task.{task}"]
+                    loaded = loader.load_skill_resources(skill=skill, selectors=keys)
+                    self.assertTrue(set(complete.resources).issubset(loaded.resources))
+                    self.assertIn(f"static/fragments/tasks/{task}.md", [r.relative_path for r in loaded.resources])
+                    repeated = loader.load_skill_resources(skill=skill, selectors=[*keys, literature, literature])
+                    self.assertEqual(loaded.resources, repeated.resources)
+                    self.assertEqual(len(loaded.resources), len(set(loaded.resources)))
+
+    def test_only_explicit_language_work_stays_narrow_among_writing_tasks(self):
+        skill = "manuscript-writing"
+        for keys in ([], ["axes.section.introduction"],
+                     ["axes.task.translation", "axes.section.discussion"],
+                     ["axes.task.confirmed-polish", "axes.section.introduction"]):
+            with self.subTest(selectors=keys):
+                loaded = loader.load_skill_resources(skill=skill, selectors=keys)
+                names = {Path(r.relative_path).name for r in loaded.resources}
+                self.assertFalse({"paragraph-logic.md", "literature-support.md", "external-evidence.md", "evidence-note.md"} & names)
+                if "axes.task.confirmed-polish" in keys:
+                    self.assertIn("local-edit.md", names)
+                self.assertIn("source span", loader.render_text(loaded))
+        # Pure wording keeps the 0.8.0 short-route limits.
+        for language, section, previous in (("chinese", "abstract", 8250),
+                                            ("chinese", "introduction", 8322),
+                                            ("english", "discussion", 8464)):
+            keys = ["axes.task.confirmed-polish", f"axes.language.{language}", f"axes.section.{section}",
+                    "shared_loads.candidate_format"]
+            with self.subTest(section=section):
+                self.assertLessEqual(loader.load_skill_resources(skill=skill, selectors=keys).total_chars, previous)
+
+    def test_writing_entry_distinguishes_ordinary_and_wording_only_edits(self):
+        entry = (ROOT / "skills/manuscript-writing/SKILL.md").read_text(encoding="utf-8")
+        for selector in ("axes.task.local-edit", "axes.task.confirmed-polish", "conditional_loads.literature_support",
+                         "--author-request", "--language-only-request", "language_entry"):
+            self.assertIn(selector, entry)
+
+    def test_reviewer_discussion_includes_literature_and_keeps_theory_optional(self):
         skill = "manuscript-writing"
         local = ["axes.task.local-edit", "axes.language.english", "axes.section.discussion",
                  "shared_loads.candidate_format"]
@@ -20,9 +91,9 @@ class OptimizationResourceTests(unittest.TestCase):
         combined = loader.load_skill_resources(skill=skill, selectors=[*local, theory])
         self.assertEqual(combined.resources[:-1], focused.resources)
         self.assertEqual(Path(combined.resources[-1].relative_path).name, "theory-reasoning.md")
-        self.assertFalse(any(Path(r.relative_path).name in
-                             {"theory-reasoning.md", "literature-support.md", "external-evidence.md"}
-                             for r in focused.resources))
+        names = {Path(r.relative_path).name for r in focused.resources}
+        self.assertTrue({"literature-support.md", "external-evidence.md"} <= names)
+        self.assertNotIn("theory-reasoning.md", names)
         repeated = loader.load_skill_resources(skill=skill, selectors=[*local, theory, theory])
         self.assertEqual(repeated.resources, combined.resources)
         self.assertEqual(repeated.total_chars, sum(len(r.content) for r in combined.resources))
@@ -46,7 +117,7 @@ class OptimizationResourceTests(unittest.TestCase):
                             "candidate --save"):
                     self.assertIn(cue, candidate)
 
-    def test_keywords_and_focused_workflow_resources_exist_and_fit(self):
+    def test_keywords_and_focused_workflow_resources_fit_in_bounded_stages(self):
         cases = [
             ("manuscript-writing", ["axes.task.full-manuscript", "axes.language.chinese", "axes.section.keywords", "shared_loads.candidate_format"]),
             ("manuscript-writing", ["axes.task.section-rewrite", "axes.language.english", "axes.section.introduction", "conditional_loads.literature_support"]),
@@ -56,7 +127,11 @@ class OptimizationResourceTests(unittest.TestCase):
         for skill, selectors in cases:
             with self.subTest(skill=skill, selectors=selectors):
                 result = loader.load_skill_resources(skill=skill, selectors=selectors)
-                self.assertLessEqual(result.total_chars, 12000)
+                plan = resource_stages.build_plan(skill=skill, selectors=selectors,
+                                                  context_id="focused", max_chars=12000)
+                self.assertEqual(result.total_chars, plan["total_unique_chars"])
+                if skill == "journal-fit-style":
+                    self.assertLessEqual(result.total_chars, 12000)
 
     def test_describe_reports_full_total_and_hashes_without_a_default_budget(self):
         plan = loader.describe_resources(skill="evidence-audit", selectors=[
@@ -79,15 +154,23 @@ class OptimizationResourceTests(unittest.TestCase):
         text = "\n".join(x.content for x in writing.resources)
         for phrase in ("supporting evidence", "research question", "hypotheses", "existing search authorization", "incremental value"):
             self.assertIn(phrase, text)
+        self.assertIn("`conclusion`", text)
+        self.assertIn("author-facing recommendation", text)
 
-    def test_all_focused_writing_routes_fit_without_optional_resource_stacking(self):
+    def test_all_focused_writing_routes_fit_in_bounded_stages_or_one_language_load(self):
         manifest = json.loads((ROOT / "skills/manuscript-writing/manifest.yaml").read_text(encoding="utf-8"))
         for task in manifest["axes"]["task"]:
             for language in manifest["axes"]["language"]:
                 for section in manifest["axes"]["section"]:
                     selectors = [f"axes.task.{task}", f"axes.language.{language}", f"axes.section.{section}", "shared_loads.candidate_format"]
                     with self.subTest(selectors=selectors):
-                        self.assertLessEqual(loader.load_skill_resources(skill="manuscript-writing", selectors=selectors).total_chars, 12000)
+                        args = dict(skill="manuscript-writing", selectors=selectors)
+                        direct = loader.load_skill_resources(**args)
+                        if task in ("confirmed-polish", "translation"):
+                            self.assertLessEqual(direct.total_chars, 12000)
+                        else:
+                            plan = resource_stages.build_plan(**args, context_id="candidate", max_chars=12000)
+                            self.assertEqual(plan["total_unique_chars"], direct.total_chars)
         self.assertLessEqual(loader.load_skill_resources(skill="manuscript-writing", selectors=["conditional_loads.revision_checks"]).total_chars, 12000)
 
     def test_describe_cli_does_not_print_instruction_bodies(self):
