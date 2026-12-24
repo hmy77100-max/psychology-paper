@@ -66,16 +66,21 @@ class PluginStructureTests(unittest.TestCase):
         for name in IMPLEMENTED_SKILLS:
             self.assertTrue((PLUGIN_ROOT / "skills" / name / "SKILL.md").is_file())
 
-    def test_marketplace_description_and_examples_are_visible_before_installation(self):
+    def test_marketplace_description_and_author_manual_example(self):
         marketplace = json.loads((PLUGIN_ROOT / ".claude-plugin/marketplace.json").read_text(encoding="utf-8"))
         plugin = json.loads((PLUGIN_ROOT / ".claude-plugin/plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(marketplace["plugins"][0]["name"], plugin["name"])
         self.assertEqual(marketplace["plugins"][0]["source"], "./")
         self.assertTrue(marketplace.get("description", "").strip())
-        intro = (PLUGIN_ROOT / "README.md").read_text(encoding="utf-8").split("## 第一次怎么用")[0]
-        self.assertIn(marketplace["description"], intro)
-        for part in ("原稿", "改稿", "为什么这样改", "作者", "边界"):
-            self.assertIn(part, intro)
+        readme = (PLUGIN_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r"^## (.+)$", readme, re.M)[:3],
+                         ["它能帮你做什么", "第一次怎么用", "作者使用手册"])
+        self.assertEqual(readme.split("## ", 1)[0].strip(), "# Psychology Paper\n\n" + marketplace["description"])
+        manual = readme.split("## 作者使用手册", 1)[1].split("\n## ", 1)[0]
+        for part in ("把三篇文献写成一段有重点的综述", "原稿示意", "改稿候选", "为什么这样改"):
+            self.assertIn(part, manual)
+        self.assertEqual(readme.count("为什么这样改"), 1)
+        self.assertNotIn("怎么接着用，边界在哪里", readme)
 
     def test_readme_distinguishes_claude_loadability_from_business_evaluation(self) -> None:
         readme = (PLUGIN_ROOT / "README.md").read_text(encoding="utf-8")

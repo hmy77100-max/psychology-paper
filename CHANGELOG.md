@@ -7,7 +7,7 @@
 - Keep confirmed journal observations available for a later local edit or project. Use the same reviewed profile when the project is created between preview and confirmation.
 - Improve citation recognition and the distinction between a synthesis, an individual finding and a proposed explanation. Check for missing sources before declaring evidence unavailable.
 - Link selected statistics to a source passage and the original analysis artifact. Distinguish a method description from an actual dependency check.
-- Complete the Claude Code marketplace description and show revision examples, usage and limits at the top of the README.
+- Complete the Claude Code marketplace description and move the worked literature review example into the author guide.
 
 ## 0.9.0 — 2026-12-19
 
