@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.10.0 — 2026-12-24
+
+- Carry the author's saved TXT edits into a wider revision. Preserve both files and ask which version to use when passages overlap only in part. Check the actual choice before reporting adoption.
+- Retrieve local choices after reopening the workspace. On a separate merge request, resolve the approved text in the original project directory and export a new TXT or Word copy.
+- Keep confirmed journal observations available for a later local edit or project. Use the same reviewed profile when the project is created between preview and confirmation.
+- Improve citation recognition and the distinction between a synthesis, an individual finding and a proposed explanation. Check for missing sources before declaring evidence unavailable.
+- Link selected statistics to a source passage and the original analysis artifact. Distinguish a method description from an actual dependency check.
+- Complete the Claude Code marketplace description and move the worked literature review example into the author guide.
+
 ## 0.9.0 — 2026-12-19
 
 - Compare original and revised citations. Flag removed sources for review and place suggested citations beside the claims they support. Authors decide which evidence to retain.

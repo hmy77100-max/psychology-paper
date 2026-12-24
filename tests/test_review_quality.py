@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from test_resource_loader import RESOURCE_BUDGET
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -47,15 +48,15 @@ class ReviewQualityTests(unittest.TestCase):
             self.assertFalse(any(x.relative_path.endswith(filename) for x in base.resources))
             selected = loader.load_skill_resources(skill='evidence-audit', selectors=['conditional_loads.' + selector])
             self.assertTrue(any(x.relative_path.endswith(filename) for x in selected.resources))
-            self.assertLessEqual(selected.total_chars, 12000)
+            self.assertLessEqual(selected.total_chars, RESOURCE_BUDGET)
 
-    def test_mixed_design_methods_load_stays_within_default_budget(self):
+    def test_mixed_design_methods_load_stays_within_validation_budget(self):
         loader = module('load_skill_resources')
         result = loader.load_skill_resources(skill='evidence-audit', selectors=[
             'axes.paper_type.empirical','axes.design_tags.survey','axes.design_tags.experiment',
             'axes.design_tags.longitudinal','axes.design_tags.behavioral-task',
             'axes.scope.full','axes.risk_threshold.all','conditional_loads.methods_review'])
-        self.assertLessEqual(result.total_chars, 12000)
+        self.assertLessEqual(result.total_chars, RESOURCE_BUDGET)
 
     def test_unknown_kind_or_status_is_rejected(self):
         for key in ('kind', 'status'):

@@ -18,14 +18,15 @@ import stat
 import sys
 import tempfile
 from collections import defaultdict
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from xml.etree import ElementTree as ET
 from xml.parsers import expat
 from xml.sax.saxutils import escape
 import zipfile
 
 from candidate_ids import allocate_candidate_id, numbered_txts, standalone_suffix
-from project_state import extract_json_frontmatter, evaluate_rules, load_state_rules
+from project_state import (PROFILE, PROFILE_DRAFT, validate_offsets, local_workspace, write_local_workspace, local_choices, extract_json_frontmatter, evaluate_rules,
+                           journal_document, load_state_rules, parse_frontmatter, standalone_journal)
 from validate_project import validate_state, validate_revision_locations, RULE_PATH
 from workflow_guards import calculate_body_budget
 
@@ -113,20 +114,8 @@ def unit_source(record, root):
 
 
 def passage_at_spans(text, spans):
-    if not isinstance(spans, list) or not spans:
-        raise ValueError("Exact source spans are required")
-    previous = 0
-    parts = []
-    for span in spans:
-        if (not isinstance(span, list) or len(span) != 2 or
-                any(type(n) is not int for n in span)):
-            raise ValueError("Source spans require two integer offsets")
-        start, end = span
-        if not 0 <= previous <= start < end <= len(text):
-            raise ValueError("Source spans must be ordered, non-overlapping and within extraction")
-        previous = end
-        parts.append(text[start:end])
-    return "\n\n".join(parts).strip()
+    validate_offsets(spans, len(text))
+    return "\n\n".join(text[start:end] for start, end in spans).strip()
 
 
 class EvidenceRequired(ValueError):
@@ -175,18 +164,29 @@ def _check_delivery(record, parts, planned, root):
                              planned=planned, project_root=root, checked_items=checked_items, report=report)
     if errors:
         raise EvidenceRequired(errors, report)
+    if record.get("source") and record.get("unit") and (root / ".psychology-paper" / "choices.json").is_file():
+        choices = local_workspace(root)[1].get("result_choices", {})
+        if choices:
+            identity = _standalone_identity(root, record)[0]
+            matching = [_read_result_fields(root, choice) for choice in choices.values()
+                        if resolve(choice["source"]["path"], root) == resolve(record["source"]["path"], root)
+                        and choice["source"]["sha256"] == identity[1]
+                        and all(any(a <= c and d <= b for a, b in identity[2])
+                                for c, d in choice["unit"]["spans"])]
+            if matching:
+                report["confirmed_results"] = matching
     return checked_items, report
 
 
 def _has_project(root):
-    # A missing, inaccessible or redirected PROJECT.md inside an existing
-    # state directory must never switch delivery to standalone mode.
+    # A standalone profile is not a partially initialized manuscript project.
     try:
         (root / ".psychology-paper").lstat()
     except FileNotFoundError:
         return False
     if not _review_location(root, "PROJECT.md").is_file():
-        raise ValueError("Incomplete project: missing .psychology-paper/PROJECT.md")
+        standalone_journal(root)
+        return False
     return True
 
 
@@ -614,6 +614,138 @@ def _review_state_write(root):
         yield commit
 
 
+def _journal_preview(record):
+    """Render observations once. The same document goes to review and publication."""
+    name = record.get("journal_name")
+    text = record.get("display_text")
+    rows = record.get("observed_style")
+    if not all(isinstance(s, str) and s.strip() for s in (name, text)) or not isinstance(rows, list):
+        raise ValueError("Provide journal_name, display_text and observed_style")
+    header = {k: record[k] for k in ("journal_name", "observed_style", "verified_on",
+              "official_requirements", "body_budget", "manuscript_fit", "revision_implications",
+              "largest_submission_risk") if k in record}
+    lines = ["# " + name, "", text]
+    if rows:
+        lines.extend(["", "## 范文观察与本稿建议"])
+    for row in rows:
+        keys = ("dimension", "source", "observation", "implication")
+        if not isinstance(row, dict) or not all(isinstance(row.get(k), str) and row[k].strip() for k in keys):
+            raise ValueError("Each observation requires dimension, source, observation and implication")
+        sections = row.get("sections", [])
+        if not isinstance(sections, list) or not all(isinstance(s, str) and s.strip() for s in sections):
+            raise ValueError("sections must list the applicable manuscript sections")
+        lines.extend(["", "### " + row["dimension"], row["source"], "", row["observation"],
+                      "", "本稿建议　" + row["implication"]])
+        if sections:
+            lines.append("适用范围　" + "、".join(sections))
+    return header, "\n".join(lines)
+
+
+def save_journal(root, record, intent=None, response=None):
+    """Keep the review draft separate until the author confirms this exact revision."""
+    from analysis_registry import atomic_write, Conflict
+
+    root = Path(root).resolve()
+    directory = root / ".psychology-paper"
+    approving = intent == "APPROVE_CURRENT"
+    if approving:
+        if not response or not response.strip() or set(record) != {"sha256"}:
+            raise ValueError("Approval needs only the preview sha256 and the author's response")
+    elif intent or response is not None:
+        raise ValueError("A journal preview cannot record an author decision")
+    else:
+        header, text = _journal_preview(record)
+    with _review_lock(root / ".pp-candidate.lock"):
+        formal = _has_project(root)
+        state = _candidate_project(root) if formal else {}
+        target = state.get("journal") or {}
+        new_directory = not directory.exists()
+        if new_directory:
+            if approving:
+                raise ValueError("No journal draft to confirm. Preview the journal first.")
+            directory.mkdir()
+        draft = _review_location(root, PROFILE_DRAFT)
+        active = _review_location(root, PROFILE)
+        pointer = state.get("optional_state_files", {}).get("journal_profile")
+        if pointer and resolve(pointer, root) != active:
+            raise ValueError("Project uses a different journal profile. Keep the existing file and check its location.")
+        scope = "project" if formal else "standalone"
+        previous = draft.read_bytes() if draft.exists() else None
+        current = active.read_bytes() if active.exists() else None
+        base = hashlib.sha256(current).hexdigest() if current is not None else None
+        if approving:
+            if previous is None or hashlib.sha256(previous).hexdigest() != record["sha256"]:
+                raise ValueError("Journal draft changed. Review the current version before confirming.")
+            header, text = parse_frontmatter(previous.decode("utf-8"), draft)
+            expected = header.pop("base_sha256")
+            if formal and header.get("scope") == "standalone":
+                # Intake changes only the scope of an existing approved profile. Check that
+                # precise earlier version, without changing any byte of the reviewed draft.
+                if current is not None:
+                    old, _ = parse_frontmatter(current.decode("utf-8"), active)
+                    if old.get("scope") != "project" or old.get("status") != "approved":
+                        raise ValueError("Check the registered journal profile before confirming")
+                    prior = re.sub(rb'("scope"\s*:\s*)"project"', rb'\1"standalone"', current, count=1)
+                    base = hashlib.sha256(prior).hexdigest()
+                header["scope"] = scope
+            if header.get("status") != "candidate" or header.get("scope") != scope or expected != base:
+                raise ValueError("Project or approved profile changed. Refresh the journal preview.")
+            header.update(status="approved", author_response=response)
+        else:
+            if current is not None:
+                old, _ = parse_frontmatter(current.decode("utf-8"), active)
+                if old.get("journal_name") == header["journal_name"] and old.get("status") == "approved":
+                    for key in ("verified_on", "official_requirements", "body_budget", "manuscript_fit",
+                                "revision_implications", "largest_submission_risk"):
+                        if key in old and key not in header:
+                            header[key] = old[key]
+            header.update(status="candidate", scope=scope, base_sha256=base)
+        name = header["journal_name"]
+        if target.get("status") == "USER_CONFIRMED" and target.get("name") != name:
+            raise ValueError("Target journal conflicts with the confirmed project")
+        document = journal_document(header, text)
+        path = active if approving else draft
+        try:
+            if approving:
+                if formal:
+                    with _review_state_write(root) as commit:
+                        if load_project(root) != state:
+                            raise ValueError("Project changed. Check the target journal again.")
+                        state["optional_state_files"]["journal_profile"] = ".psychology-paper/" + PROFILE
+                        state["journal"] = {"name": name, "status": "USER_CONFIRMED"}
+                        atomic_write(active, document, current)
+                        try:
+                            commit(state)
+                        except (OSError, ValueError):
+                            # Keep the previous approval and the review draft available for retry.
+                            if current is not None:
+                                atomic_write(active, current.decode("utf-8"), document.encode())
+                            elif active.read_bytes() == document.encode():
+                                active.unlink()
+                            raise
+                else:
+                    atomic_write(active, document, current)
+            elif previous != document.encode():
+                if previous is not None and record.get("expected_sha256") != hashlib.sha256(previous).hexdigest():
+                    raise ValueError("Check the existing draft and provide expected_sha256 to update it")
+                try:
+                    atomic_write(draft, document, previous)
+                except (Conflict, OSError, ValueError):
+                    if new_directory and not any(directory.iterdir()):
+                        directory.rmdir()
+                    raise
+        except Conflict as exc:
+            raise ValueError("Journal files changed. Reopen the current version") from exc
+        saved = path.read_bytes()
+        if saved != document.encode():
+            raise ValueError("Journal file changed during delivery")
+        if approving and draft.read_bytes() == previous:
+            draft.unlink()
+        return {"status": "JOURNAL_APPROVED" if approving else "JOURNAL_CANDIDATE",
+                "path": path.relative_to(root).as_posix(), "sha256": hashlib.sha256(saved).hexdigest(),
+                "display_text": text, "errors": []}
+
+
 def _candidate_input(root, record):
     pasted = "source_text" in record
     if pasted:
@@ -755,8 +887,8 @@ def _check_live_decision(root, state, unit, record):
         raise ValueError("The decision refers to a different batch TXT")
 
 
-def _standalone_path(root, record):
-    """Recover a batch from its filename without a second copy or a registry."""
+def _standalone_identity(root, record):
+    legacy = None
     if "source_text" in record:
         identity = ["source_text", record["source_text"]]
         protected = ()
@@ -764,22 +896,175 @@ def _standalone_path(root, record):
         source = record["source"]
         protected = (resolve(source["path"], root), resolve(record["extraction"]["path"], root))
         identity = [os.path.normcase(str(protected[0])), source["sha256"], record["unit"]["spans"]]
+        if protected[0].suffix.lower() == ".docx":
+            extracted = text_of(snapshot(record["extraction"], root)[0])
+            original = passage_at_spans(extracted, identity[2])
+            whole = _docx_text(snapshot(source, root)[0])
+            if whole != extracted:
+                start = whole.find(extracted)
+                if start >= 0 and whole.find(extracted, start + 1) < 0:
+                    legacy = standalone_suffix(identity)
+                    identity[2] = [[start + a, start + b] for a, b in identity[2]]
+                elif "".join(extracted.split()) != "".join(whole.split()):
+                    raise ValueError("Locate the passage in the complete Word text; the excerpt is missing or ambiguous")
+    return identity, legacy, protected
+
+
+def _standalone_path(root, record, *, identity_info=None):
+    """Keep the stable range-based key used by project intake."""
+    identity, legacy, protected = identity_info or _standalone_identity(root, record)
     suffix = standalone_suffix(identity)
     used, matches = [], []
     for number, entry in numbered_txts(root):
         used.append(number)
         if entry.name[5:] == suffix:
             matches.append(number)
+            matched_path = entry.name
+        elif legacy and entry.name[5:] == legacy:
+            prior = _batch_path(root, entry.name)
+            if _candidate_sections(prior.read_bytes())[1][0] == unit_source(record, root):
+                matches.append(number)
+                matched_path = entry.name
     if len(matches) > 1 or (matches and used.count(matches[0]) > 1):
         raise ValueError("Ambiguous batch TXT or candidate number")
     number, previous = allocate_candidate_id(used=used, revision_of=matches[0] if matches else None)
-    path = _batch_path(root, number + suffix)
+    path = _batch_path(root, matched_path if previous else number + suffix)
     if (record.get("candidate_id", number) != number or
             ("batch_path" in record and _batch_path(root, record["batch_path"]) != path)):
         raise ValueError("Use the numbered TXT for this source and passage")
     if path in protected:
         raise ValueError("An editable candidate cannot replace a source or its extraction")
     return path, previous
+
+
+def _fingerprint(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _local_blocks(text):
+    return [s.strip() for s in re.split(r"\n[ \t]*\n+", text)]
+
+
+def _overlaps(index, name, target):
+    for old_name, old in index.items():
+        if (name == old_name or old.get("superseded_by") or old["source"] != target["source"]
+                or old["sha256"] != target["sha256"]):
+            continue
+        spans = target["spans"]
+        if any(a < d and c < b for a, b in spans for c, d in old["spans"]):
+            covered = all(any(a <= c and d <= b for a, b in spans) for c, d in old["spans"])
+            yield old_name, old, covered
+
+
+def _keep_edits(root, name, old, target, revised, selected):
+    """Preserve the author's blocks in place. Never edit a checked display_text."""
+    mode, (before, current, _) = _candidate_sections(_batch_path(root, name).read_bytes())
+    if old["original"] != _fingerprint(before):
+        raise ValueError(f"{name}: the original passage changed. Check the original TXT")
+    if selected and selected["status"] == "RETAINED":
+        current = before
+    prior, new = _local_blocks(current), _local_blocks(revised)
+    mapped = len(new) == len(target["spans"]) and len(prior) == len(old["spans"])
+    position = 0
+    for i, block in enumerate(prior):
+        if (not selected and len(prior) == len(old["revised"]) and
+                _fingerprint(block) == old["revised"][i] and i not in old.get("protected", [])):
+            continue
+        if mapped:
+            c, d = old["spans"][i]
+            slot = next(j for j, (a, b) in enumerate(target["spans"]) if a <= c and d <= b)
+            if block in new[slot]:
+                continue
+        else:
+            start = revised.find(block, position)
+            if start >= 0:
+                position = start + len(block)
+                continue
+        raise ValueError(f"{name}: keep this edited or selected passage in the corresponding revised "
+                         f"section, then resubmit the complete candidate: {block}")
+
+
+def _indexed_delivery(root, record, parts, data):
+    """An expanded scope is a new proposal. A previous choice remains live until the next choice."""
+    info = _standalone_identity(root, record)
+    identity, _, protected = info
+    before, workspace = local_workspace(root)
+    index = workspace.setdefault("candidates", {})
+    source = protected[0].relative_to(root) if protected[0].is_relative_to(root) else protected[0]
+    target = dict(source=os.path.normcase(str(source)), sha256=identity[1],
+                  spans=identity[2], original=_fingerprint(parts[0]),
+                  revised=[_fingerprint(s) for s in _local_blocks(parts[1])])
+    prior = {row["path"]: row for row in workspace["approved_decisions"]}
+    # Earlier PP versions encoded positions only in the filename.
+    unindexed = [p for _, p in numbered_txts(root) if p.name not in index and
+                 re.fullmatch(r"\d{5}-candidate-[a-f0-9]{16}\.txt", p.name)]
+    if unindexed:
+        from init_project import _recover_spans
+        text = text_of(snapshot(record["extraction"], root)[0])
+        if protected[0].suffix.lower() == ".docx":
+            text = _docx_text(snapshot(record["source"], root)[0])
+        for p in unindexed:
+            try:
+                original = _candidate_sections(_batch_path(root, p.name).read_bytes())[1][0]
+                old_spans = _recover_spans(text, original, identity[:2], p.name[5:])
+            except (OSError, ValueError):
+                continue
+            index[p.name] = dict(target, spans=old_spans, original=_fingerprint(original), revised=[])
+    requested = Path(record.get("batch_path", "")).name
+    path, previous = _standalone_path(root, {k: v for k, v in record.items()
+                                             if k not in ("batch_path", "candidate_id")}, identity_info=info)
+    old = index.get(path.name, {})
+    if old.get("superseded_by"):
+        raise ValueError(f"Use the selected batch {old['superseded_by']} or ask the author to reopen this range")
+    if previous:
+        current = _candidate_sections(path.read_bytes())[1]
+        if current[0] != parts[0]:
+            raise ValueError("The current TXT belongs to a different passage")
+        marks = old.get("protected", [])
+        for i, block in enumerate(_local_blocks(current[1])):
+            if (i in marks or i >= len(old.get("revised", ())) or _fingerprint(block) != old["revised"][i]):
+                target.setdefault("protected", []).extend(
+                    j for j, part in enumerate(_local_blocks(parts[1])) if block in part)
+    index[path.name] = target
+    conflicts, expanded = [], []
+    write_record = record
+    for name, other, covered in _overlaps(index, path.name, target):
+        p = _batch_path(root, name)
+        ref = {"path": name, "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
+        if covered:
+            _keep_edits(root, name, other, target, parts[1], prior.get(name))
+            expanded.append(ref)
+        else:
+            conflicts.append(ref)
+        if requested == name and not previous:
+            if (_batch_path(root, record["batch_path"]) != p
+                    or record.get("expected_sha256", ref["sha256"]) != ref["sha256"]):
+                raise ValueError("Previous batch changed. Read the latest TXT before extending its range")
+            write_record = {k: v for k, v in record.items() if k not in ("expected_sha256", "batch_path", "candidate_id")}
+    _standalone_path(root, write_record, identity_info=info)
+    original_bytes = path.read_bytes() if previous else None
+    _write_candidate(path, data, write_record, previous, standalone_original=parts[0])
+    if path.read_bytes() != data:
+        raise ValueError("Candidate changed during delivery")
+    try:
+        write_local_workspace(root, before, workspace)
+    except (OSError, ValueError):
+        if path.read_bytes() == data and data != original_bytes:
+            if original_bytes is None:
+                path.unlink()
+            else:
+                from analysis_registry import atomic_write
+                atomic_write(path, original_bytes.decode("utf-8"), data)
+        raise
+    result = {}
+    if expanded:
+        result["extends"] = expanded
+    if conflicts:
+        result["overlap_choice_required"] = conflicts
+        result["next_action"] = ("Show both scopes and ask which whole batch to use. Keep both files. "
+                                 "After an explicit choice pass the other path and sha256 in replace_batches "
+                                 "to decision --save. For a combination review the union first.")
+    return path, result
 
 
 def _write_candidate(path, data, record, previous, *, standalone_original=None):
@@ -861,7 +1146,17 @@ def _base_text(root, state):
         return text_of(data)
     if not layout:
         raise ValueError("Register the complete text for the original manuscript before linking passages")
-    return text_of(snapshot(layout, root)[0])
+    return text_of(_verified_base(root, layout, data)[0])
+
+
+def _verified_base(root, layout, source_data):
+    if layout.get("computed_from") != "word-paragraphs":
+        return snapshot(layout, root)
+    data = _docx_text(source_data).encode("utf-8")
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != layout["sha256"]:
+        raise ValueError("The verified Word paragraph mapping changed")
+    return data, digest
 
 
 def _check_origin(unit, loc, shown, base):
@@ -1036,9 +1331,13 @@ def save_candidate(root, record):
         with _review_lock(root / ".pp-candidate.lock"):
             if _has_project(root):
                 raise ValueError("Project initialized during delivery; retry against its current state")
-            path, previous = _standalone_path(root, record)
-            _write_candidate(path, data, record, previous, standalone_original=parts[0])
-            location = {"path": path.name, "heading": LABELS[record["mode"]][1]}
+            if "source_text" in record:
+                path, previous = _standalone_path(root, record)
+                _write_candidate(path, data, record, previous, standalone_original=parts[0])
+                scope = {}
+            else:
+                path, scope = _indexed_delivery(root, record, parts, data)
+            location = {"path": path.name, "heading": LABELS[record["mode"]][1], **scope}
             unit_id = path.stem if "source_text" in record else record["unit"]["id"]
             return _saved_candidate(path, data, unit_id, location, record, root, parts[0], checked)
     with _review_state_write(root) as commit:
@@ -1104,14 +1403,144 @@ def _active_text(root, state, unit, base):
     return current
 
 
+def _local_selection(root, row):
+    path = _batch_path(root, row["path"])
+    mode, parts = _candidate_sections(path.read_bytes())
+    if (LABELS[mode][1] != row["heading"]
+            or hashlib.sha256(parts[0].encode()).hexdigest() != row["original_sha256"]):
+        raise ValueError(f"{path.name}: the original passage or heading changed")
+    return parts[1] if row["status"] == "APPROVED" else parts[0]
+
+
+def _save_local_choices(root, choices, response):
+    with _review_lock(root / ".pp-candidate.lock"):
+        if _has_project(root):
+            raise ValueError("Project created during review. Retry using the registered location")
+        before, workspace = local_workspace(root)
+        rows = workspace["approved_decisions"]
+        index = workspace.get("candidates", {})
+        by_path = {row["path"]: row for row in rows}
+        changed, touched = {}, set()
+        for choice in choices:
+            item, action = choice["record"], choice["intent"]
+            uid = item["unit"]
+            if isinstance(uid, dict):
+                uid = uid["id"]
+            path = _batch_path(root, item["artifact"]["path"])
+            if (not isinstance(uid, str) or not uid.strip() or uid in changed or path in touched
+                    or path.parent != root or not re.fullmatch(r"\d{5}-candidate-[a-f0-9]{16}\.txt", path.name)
+                    or sum(n == path.name[:5] for n, _ in numbered_txts(root)) != 1
+                    or path.stat().st_nlink != 1):
+                raise ValueError("Select one distinct saved local batch for each decision")
+            data, sha = snapshot(item["artifact"], root)
+            mode, parts = _candidate_sections(data)
+            target = index.get(path.name)
+            if target and (target.get("superseded_by") or target["original"] != _fingerprint(parts[0])):
+                raise ValueError("The batch was superseded or its original text changed. Review the active TXT")
+            if action in {"APPROVE_CURRENT", "RETAIN_CURRENT"}:
+                conflicts = []
+                if target:
+                    for name, other, covered in list(_overlaps(index, path.name, target)):
+                        prior = _batch_path(root, name)
+                        if prior in touched:
+                            raise ValueError("Cannot select overlapping batches together")
+                        if covered:
+                            _keep_edits(root, name, other, target,
+                                        parts[1] if action == "APPROVE_CURRENT" else parts[0], by_path.get(name))
+                        else:
+                            conflicts.append({"path": name, "sha256": hashlib.sha256(prior.read_bytes()).hexdigest()})
+                        other["superseded_by"] = path.name
+                        by_path.pop(name, None)
+                if conflicts != item.get("replace_batches", []):
+                    raise ValueError("Ask which overlapping batch the author chooses. To replace the other full "
+                                     "batch(es), confirm these exact versions in replace_batches: " +
+                                     json.dumps(conflicts, ensure_ascii=False))
+                by_path[path.name] = dict(source="user", unit_id=uid, path=path.name,
+                    status="APPROVED" if action == "APPROVE_CURRENT" else "RETAINED",
+                    sha256=sha, heading=LABELS[mode][1], author_response=response,
+                    original_sha256=hashlib.sha256(parts[0].encode()).hexdigest())
+            elif action in {"PARTIAL", "DEFER", "REJECT"}:
+                by_path.pop(path.name, None)
+            else:
+                raise ValueError("Unsupported local decision")
+            touched.add(path)
+            changed[uid] = action
+        saved = list(by_path.values())
+        workspace["approved_decisions"] = saved
+        write_local_workspace(root, before, workspace)
+        _, actual = local_choices(root)
+        if actual != saved:
+            raise ValueError("Could not read back the selected local batches")
+        for row in actual:
+            if root / row["path"] in touched:
+                _local_selection(root, row)
+        return _choice_receipt(changed, "standalone")
+
+
+def _choice_receipt(changed, scope):
+    approved = [uid for uid, action in changed.items() if action == "APPROVE_CURRENT"]
+    return {"status": "CHOICE_RECORDED", "scope": scope, "choices": changed, "errors": [],
+            "adoption_confirmed": bool(approved), "offer_polish_for": approved}
+
+
+def _read_result_fields(root, choice):
+    from analysis_registry import selected_fields
+    source = choice["source"]
+    path = resolve(source["path"], root)
+    if _has_project(root):
+        state = load_project(root)
+        if (resolve(state["authoritative_manuscript"], root) != path
+                or state["source_sha256"] != source["sha256"]):
+            raise ValueError("Result selection belongs to another manuscript or version")
+    data, _ = snapshot(source, root)
+    original = _docx_text(data) if path.suffix.lower() == ".docx" else text_of(data)
+    passage_at_spans(original, choice["unit"]["spans"])
+    raw, _ = snapshot(choice["run"], root)
+    return {**choice, **selected_fields(raw, choice["selected_results"]),
+            "status": "RESULT_FIELDS_CONFIRMED", "errors": [], "text_adopted": False,
+            "selection_id": "results:" + choice["unit"]["id"]}
+
+
+def _save_result_fields(root, record, response):
+    if set(record) != {"source", "unit", "run", "selected_results"}:
+        raise ValueError("Confirm chosen statistics separately from changes to the text")
+    uid = record["unit"].get("id")
+    if not isinstance(uid, str) or not uid.strip():
+        raise ValueError("Give this result selection a stable ID")
+    choice = {"unit": {"id": uid, "spans": record["unit"].get("spans")},
+              "author_response": response, "selected_results": record["selected_results"]}
+    for name in ("source", "run"):
+        ref = record[name]
+        choice[name] = {"path": str(resolve(ref["path"], root)), "sha256": ref["sha256"]}
+    # This position index remains available under the same root after project intake.
+    with _review_lock(root / ".pp-candidate.lock"):
+        before, workspace = local_workspace(root)
+        verified = _read_result_fields(root, choice)
+        saved = workspace.setdefault("result_choices", {})
+        if uid in saved and (saved[uid]["unit"] != choice["unit"] or saved[uid]["source"] != choice["source"]):
+            raise ValueError("Use a distinct selection ID for another passage or manuscript")
+        saved[uid] = choice
+        write_local_workspace(root, before, workspace)
+        seen = _read_result_fields(root, local_workspace(root)[1]["result_choices"][uid])
+        if seen != verified:
+            raise ValueError("Selected statistics could not be verified on reopening")
+        return seen
+
+
 def _save_live_decision(root, record, intent, response):
     """A decision follows an existing passage, without freezing or copying its text."""
     root = Path(root).resolve()
     if not isinstance(response, str) or not response.strip():
         raise ValueError("The author's actual response is required")
+    if "selected_results" in record or "run" in record:
+        if intent != "APPROVE_CURRENT":
+            raise ValueError("Use APPROVE_CURRENT to record an explicit choice of statistical fields")
+        return _save_result_fields(root, record, response)
     choices = record.get("decisions") if intent == "BATCH" else [{"intent": intent, "record": record}]
     if not isinstance(choices, list) or not choices:
         raise ValueError("A decision needs a selection")
+    if not _has_project(root):
+        return _save_local_choices(root, choices, response)
     with _review_state_write(root) as commit:
         state = _candidate_project(root)
         base = _base_text(root, state)
@@ -1175,13 +1604,26 @@ def _save_live_decision(root, record, intent, response):
         commit(state)
         if load_project(root)["revision"] != state["revision"]:
             raise ValueError("The updated manuscript locations could not be read back")
-        return {"status": "CHOICE_RECORDED", "choices": changed, "errors": [],
-                "offer_polish_for": [uid for uid, action in changed.items() if action == "APPROVE_CURRENT"]}
+        return _choice_receipt(changed, "project")
 
 
 def read_adopted(root, unit_id):
     """Read the committed selection and recover its text from the verified review artifact."""
     root = Path(root).resolve()
+    if isinstance(unit_id, str) and unit_id.startswith("results:"):
+        selected = local_workspace(root)[1].get("result_choices", {})
+        uid = unit_id.removeprefix("results:")
+        if uid in selected:
+            return _read_result_fields(root, selected[uid])
+    if not _has_project(root):
+        rows = [row for row in local_choices(root)[1]
+                if unit_id in (row["unit_id"], Path(row["path"]).stem)]
+        if len(rows) != 1:
+            raise ValueError("Select a unique recorded local batch by its TXT stem")
+        row = rows[0]
+        return {"status": row["status"], "unit": unit_id, "errors": [],
+                "location": {"path": row["path"], "heading": row["heading"]},
+                "author_response": row["author_response"], "text": _local_selection(root, row)}
     state = load_project(root)
     flow = state["revision"]
     matches = [unit for unit in flow["units"] if unit["id"] == unit_id]
@@ -1301,8 +1743,8 @@ def _word_paragraphs(body, w, base):
         text = "".join(entry[3] for entry in runs)
         if not text.strip():
             return
-        start = base.find(text, cursor)
-        if start == -1 or base[cursor:start].strip():
+        start = (cursor + int(bool(paragraphs))) if base is None else base.find(text, cursor)
+        if start == -1 or (base is not None and base[cursor:start].strip()):
             raise ValueError("The complete extraction does not match the visible Word paragraphs in order")
         paragraphs.append((start, start + len(text), text, runs, barriers))
         cursor = start + len(text)
@@ -1315,12 +1757,12 @@ def _word_paragraphs(body, w, base):
                 walk(node)
 
     walk(body)
-    if field_depth or base[cursor:].strip():
+    if field_depth or (base is not None and base[cursor:].strip()):
         raise ValueError("Incomplete Word paragraph or field mapping")
     return paragraphs
 
 
-def _word_edits(xml, base, edits):
+def _word_body(xml):
     root = ET.fromstring(xml)
     w = root.tag.rpartition("}")[0] + "}"
     if root.tag not in ("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}document",
@@ -1329,6 +1771,25 @@ def _word_edits(xml, base, edits):
     body = root.find(w + "body")
     if body is None:
         raise ValueError("Missing Word document body")
+    return root, w, body
+
+
+def _docx_text(data):
+    """Build an in-memory whole text with the exporter's paragraph and field rules."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as package:
+            if package.namelist().count("word/document.xml") != 1:
+                raise ValueError("Missing or ambiguous Word main document")
+            xml = package.read("word/document.xml")
+        _, w, body = _word_body(xml)
+        _word_text_offsets(xml, w + "t")
+        return "\n".join(p[2] for p in _word_paragraphs(body, w, None))
+    except (zipfile.BadZipFile, ET.ParseError, expat.ExpatError, RuntimeError) as exc:
+        raise ValueError(f"Unable to verify the Word manuscript: {exc}") from exc
+
+
+def _word_edits(xml, base, edits):
+    root, w, body = _word_body(xml)
     locations = dict(zip(root.iter(w + "t"), _word_text_offsets(xml, w + "t"), strict=True))
     paragraphs = _word_paragraphs(body, w, base)
     changes = defaultdict(list)
@@ -1545,7 +2006,7 @@ def _merge_view(root, state, request):
                     raise ValueError("Original ranges must refer to the authoritative manuscript text")
                 base_data, base_hash = source_data, source_hash
             else:
-                base_data, base_hash = snapshot(layout, root)
+                base_data, base_hash = _verified_base(root, layout, source_data)
         elif authority.suffix.lower() in {".md", ".txt", ".markdown"}:
             base_data, base_hash = source_data, source_hash
         else:
@@ -1647,9 +2108,10 @@ def _merge_view(root, state, request):
     return view, text, word_inputs
 
 
-def _require_word_request(record, reply, prompt=None):
-    if not isinstance(record, dict) or Path(str(record.get("output", ""))).suffix.lower() != ".docx":
+def _require_file_request(record, reply, prompt=None):
+    if not isinstance(record, dict) or "output" not in record:
         return
+    word = Path(str(record["output"])).suffix.lower() == ".docx"
     # Ambiguous requests can be resolved by a scoped offer followed by an affirmative reply.
     answer = reply.strip().strip("。.!！").lower()
     assent = re.fullmatch(r"(?:好[的啊呀]?|可以|确认|同意|对|是的?|行|没问题|ok(?:ay)?|yes|sure|go ahead|please do)", answer)
@@ -1663,6 +2125,17 @@ def _require_word_request(record, reply, prompt=None):
     doubtful = r"[不没别]|等我|再说|再合稿|还是|或者|\b(?:not|never|later|if|or|whether|how|without)\b|n['’]t\b"
     clauses = [c.strip() for c in re.split(r"[，,；;。！？!?]", statement)]
     direct = any(re.match(chinese + "|" + english, clause) for clause in clauses)
+    if not word:
+        if record.get("scope") == "selected":
+            direct |= any(re.match(r"(?:这次|只|请|现在|帮我|就|麻烦)*(?:把[^，。！？]+)?合并(?:第|选中|已采纳|这几|正文|所选|当前)", c)
+                          and not re.search(r"句|词|短语", c) for c in clauses)
+        direct |= any(re.match(r"(?:请|现在|帮我|麻烦)*(?:另存|导出).*(?:\.txt|文本终稿)", c) for c in clauses)
+    # A format before the action can describe the input. Only the requested output is binding.
+    incompatible = r"(?<![a-z])txt(?![a-z])|纯文本" if word else r"(?<![a-z])(?:word|docx)(?![a-z])"
+    for clause in clauses:
+        action = re.search(r"合稿|合成|合并|并成|另存|生成|导出|整理成|merge|assemble|export|save|create|produce", clause)
+        if re.search(incompatible, clause[action.end():] if action else clause):
+            direct = False
     for clause in clauses:
         if re.search(r"合稿|合成|合并|导出|生成|word|docx|merge|export", clause) and re.search(doubtful, clause):
             direct = False
@@ -1671,7 +2144,8 @@ def _require_word_request(record, reply, prompt=None):
     if not replying_to_offer and re.search(r"[？?]|吗|么", statement):
         direct = False
     if not direct:
-        raise ValueError("Word delivery needs the author's explicit merge request or agreement to a clear merge offer")
+        raise ValueError("File delivery needs the author's explicit merge request or agreement to a clear merge offer. "
+                         "Keep the recorded choices and ask whether to assemble the final manuscript.")
 
 
 def _authorized_scope(view):
@@ -1687,23 +2161,101 @@ def _authorized_scope(view):
     return saved
 
 
-def authorize_merge(root, record, utterance, author_prompt=None):
-    """Propose a separate, versioned merge scope using the author's actual reply."""
+def _local_merge_intake(root, request):
+    """Resolve a local choice through the same verified TXT positions as explicit intake."""
+    from init_project import _prepare_project
+
+    if not isinstance(request, dict) or request.get("scope") != "whole":
+        raise ValueError("Use whole scope for an authorized local merge")
+    output = Path(str(request.get("output", ""))).suffix.lower()
+    _, workspace = local_workspace(root)
+    if not workspace["approved_decisions"]:
+        raise ValueError("No recorded author choices for this local merge")
+    if output == ".txt":
+        rows = workspace.get("candidates", {})
+        names = {rows.get(row["path"], {}).get("source") for row in workspace["approved_decisions"]}
+        if len(names) != 1 or None in names:
+            raise ValueError("Use explicit project intake for ambiguous or unindexed manuscript text")
+        source = root / names.pop()
+        if (source.resolve() != source or not source.is_relative_to(root) or not source.is_file()
+                or source.suffix.lower() not in {".md", ".txt", ".markdown"}):
+            raise ValueError("Confirm a text manuscript in this workspace before merging")
+    elif output == ".docx":
+        sources = [p for p in root.iterdir() if p.is_file() and p.suffix.lower() == ".docx"
+                   and not p.name.startswith("~$")]
+        if len(sources) != 1 or sources[0].resolve() != sources[0]:
+            raise ValueError("Confirm the original DOCX. Use explicit project intake when the source is ambiguous")
+        source = sources[0]
+    else:
+        raise ValueError("Specify a new TXT or DOCX output")
+    state, body, profile, saved = _prepare_project(root, source, mode="local-edit")
+    plan = state["revision"]["units"]
+    # A short local ID may be reused. Never let it select a different batch by accident.
+    aliases = defaultdict(set)
+    for unit in plan:
+        aliases[unit["id"]].add(unit["id"])
+    for row in saved:
+        aliases[row["unit_id"]].add(Path(row["path"]).stem)
+    request = copy.deepcopy(request)
+    for key in ("units", "original_units"):
+        if key not in request:
+            continue
+        if not isinstance(request[key], list):
+            raise ValueError("Use a list of saved unit IDs in the merge scope")
+        ids = []
+        for uid in request[key]:
+            if not isinstance(uid, str) or len(aliases[uid]) != 1:
+                raise ValueError("Unknown or ambiguous local choice. Use the exact candidate TXT stem")
+            ids.append(next(iter(aliases[uid])))
+        request[key] = ids
+    retained = set(request.get("original_units", ()))
+    for unit in plan:
+        if not unit.get("live_choice") and unit["id"] not in retained:
+            raise ValueError(f"{unit['id']}: confirm the pending batch or explicitly keep its original text")
+    return state, body, profile, request
+
+
+def authorize_merge(root, record, utterance, author_prompt=None, *, save=False):
+    """Preview without writes, or commit the checked project and merge scope together."""
     try:
+        root = Path(root).resolve()
         if not isinstance(utterance, str) or not utterance.strip():
             raise ValueError("The author's merge request is required")
         if author_prompt is not None and (not isinstance(author_prompt, str) or not author_prompt.strip()):
             raise ValueError("Record the actual merge question when authorization is a reply")
-        _require_word_request(record, utterance, author_prompt)
-        state = load_project(root)
-        view, _, _ = _merge_view(root, state, record)
-        approval = {
-            "request": copy.deepcopy(record), "author_response": utterance, "versions": _authorized_scope(view),
-        }
-        if author_prompt is not None:
-            approval["author_prompt"] = author_prompt
-        state["revision"]["merge_approval"] = approval
-        return {"status": "PROPOSED", "errors": [], "proposed_state": state, "write_allowed": False}
+        _require_file_request(record, utterance, author_prompt)
+        project = _has_project(root)
+        lock = nullcontext()
+        if save:
+            lock = _review_state_write(root) if project else _review_lock(root / ".pp-candidate.lock")
+        with lock as commit:
+            if project:
+                state = load_project(root)
+            else:
+                if (root / ".psychology-paper/PROJECT.md").exists():
+                    raise ValueError("The project was created during authorization. Read the current unit plan")
+                state, body, profile, record = _local_merge_intake(root, record)
+            view, _, _ = _merge_view(root, state, record)
+            approval = {
+                "request": copy.deepcopy(record), "author_response": utterance, "versions": _authorized_scope(view),
+            }
+            if author_prompt is not None:
+                approval["author_prompt"] = author_prompt
+            state["revision"]["merge_approval"] = approval
+            if not save:
+                return {"status": "PROPOSED", "errors": [], "write_allowed": False,
+                        "next_action": "Repeat AUTHORIZE_MERGE with --save to register this scope before MERGE_CONFIRMED",
+                        "proposed_state": state}
+            if project:
+                commit(state)
+            else:
+                from init_project import _publish_project
+                _publish_project(_review_location(root, "PROJECT.md"), state, body, profile)
+            if load_project(root)["revision"] != state["revision"]:
+                raise ValueError("Merge permission could not be read back")
+            return {"status": "MERGE_AUTHORIZED", "errors": [], "write_allowed": False,
+                    "intake": "existing_project" if project else "local_choices",
+                    "unit_ids": [part["id"] for part in view["units"]], "next_action": "MERGE_CONFIRMED"}
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         return {"status": "MERGE_BLOCKED", "errors": [str(exc)]}
 
@@ -1711,11 +2263,15 @@ def authorize_merge(root, record, utterance, author_prompt=None):
 def merge_confirmed(root):
     """Use only the saved scope. An authorized file export is published without replacement."""
     try:
+        root = Path(root).resolve()
+        if not _has_project(root):
+            raise ValueError("No saved merge authorization. Use decision --save --intent AUTHORIZE_MERGE "
+                             "with the author's request and scope to import recorded local choices")
         state = load_project(root)
         approval = state["revision"].get("merge_approval")
         if not isinstance(approval, dict) or not isinstance(approval.get("author_response"), str) or not approval["author_response"].strip():
             raise ValueError("No saved author authorization to merge this scope")
-        _require_word_request(approval["request"], approval["author_response"], approval.get("author_prompt"))
+        _require_file_request(approval["request"], approval["author_response"], approval.get("author_prompt"))
         view, text, word_inputs = _merge_view(root, state, approval["request"])
         if _authorized_scope(view) != approval["versions"]:
             raise ValueError("Merge scope, source or selected version has changed since authorization")
@@ -1736,10 +2292,9 @@ def merge_confirmed(root):
                     temp.write(text.encode("utf-8"))
                 else:
                     write_merged_docx(temp, *word_inputs)
-            if word_inputs is not None:
-                latest = load_project(root)
-                if latest != state or _merge_view(root, latest, approval["request"])[0] != view:
-                    raise ValueError("The manuscript, candidate or approval changed while preparing the Word copy")
+            latest = load_project(root)
+            if latest != state or _merge_view(root, latest, approval["request"])[0] != view:
+                raise ValueError("The manuscript, candidate or approval changed while preparing the final copy")
             if os.name == "nt":
                 temporary.rename(output)  # Windows rename refuses an existing target.
             else:
@@ -1773,12 +2328,12 @@ def main(argv=None):
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["candidate", "preflight", "stage", "decision", "sync"])
+    parser.add_argument("command", choices=["journal", "candidate", "preflight", "stage", "decision", "sync"])
     parser.add_argument("--project-root", default=".")
     parser.add_argument("--record", help="JSON path or - for stdin")
     parser.add_argument("--save", action="store_true", help="Save a batch TXT, an author choice or a scoped merge authorization")
     parser.add_argument("--unit", help="Unit to retrieve with decision --intent READ_ADOPTED")
-    parser.add_argument("--intent")
+    parser.add_argument("--intent", help="For local choices or a project: AUTHORIZE_MERGE --save, then MERGE_CONFIRMED")
     parser.add_argument("--section")
     parser.add_argument("--author-response")
     parser.add_argument("--author-prompt", help="Actual question when the author replies to a merge offer")
@@ -1790,7 +2345,7 @@ def main(argv=None):
         authorizing = args.command == "decision" and args.intent == "AUTHORIZE_MERGE"
         choosing = args.command == "decision" and args.intent in {
             "APPROVE_CURRENT", "RETAIN_CURRENT", "BATCH", "PARTIAL", "DEFER", "REJECT"}
-        if args.save and args.command != "candidate" and not (authorizing or choosing):
+        if args.save and args.command not in ("candidate", "journal") and not (authorizing or choosing):
             raise ValueError("--save registers a batch TXT, author choice or a scoped merge authorization")
         if args.unit is not None and not reading_decision:
             raise ValueError("--unit is used to retrieve an adoption")
@@ -1821,7 +2376,11 @@ def main(argv=None):
             record = json.loads(sys.stdin.read() if args.record == "-" else resolve(args.record, root).read_text(encoding="utf-8-sig"))
             if not isinstance(record, dict):
                 raise ValueError("Record must be a JSON object")
-            if args.command == "candidate" and args.save:
+            if args.command == "journal":
+                if not args.save or args.section or args.explicit_stage_request:
+                    raise ValueError("Use journal --save with a preview or confirmation record")
+                result = save_journal(root, record, args.intent, args.author_response)
+            elif args.command == "candidate" and args.save:
                 if any((args.intent, args.author_response, args.section, args.explicit_stage_request)):
                     raise ValueError("Saving a candidate does not record an author decision")
                 result = save_candidate(root, record)
@@ -1831,16 +2390,8 @@ def main(argv=None):
             elif args.command == "sync": result = sync_status(record, root)
             elif choosing and args.save:
                 result = _save_live_decision(root, record, args.intent, args.author_response)
-            elif authorizing and args.save:
-                with _review_state_write(root) as commit:
-                    result = authorize_merge(root, record, args.author_response, args.author_prompt)
-                    if not result["errors"]:
-                        proposed = result.pop("proposed_state")
-                        commit(proposed)
-                        if load_project(root)["revision"].get("merge_approval") != proposed["revision"]["merge_approval"]:
-                            raise ValueError("Merge permission could not be read back")
-                        result["status"] = "MERGE_AUTHORIZED"
-            elif authorizing: result = authorize_merge(root, record, args.author_response, args.author_prompt)
+            elif authorizing:
+                result = authorize_merge(root, record, args.author_response, args.author_prompt, save=args.save)
             else: result = propose_decision(root, record, args.intent, args.author_response, args.explicit_stage_request)
         result.update(read_only=not args.save and "output" not in result, scientific_verification=False)
         print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -1849,7 +2400,11 @@ def main(argv=None):
         print(json.dumps(exc.result(), ensure_ascii=False))
         return 1
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
-        print(json.dumps({"errors": [str(exc)], "read_only": not args.save}, ensure_ascii=False))
+        failure = {"errors": [str(exc)], "read_only": not args.save}
+        if choosing and args.save:
+            failure.update(status="CHOICE_NOT_CONFIRMED", adoption_confirmed=False,
+                           message="采纳登记未核实，不能报告已采纳。请核对原 TXT 和回执后再继续。")
+        print(json.dumps(failure, ensure_ascii=False))
         return 2
 
 

@@ -1,5 +1,6 @@
 {
   "name": "psychology-paper-github",
+  "description": "Psychology Paper（PP）是一款面向心理学研究者的 Codex 和 Claude Code 改稿插件。",
   "owner": { "name": "Psychology Paper Contributors" },
   "plugins": [
     { "name": "psychology-paper", "source": "./" }

@@ -11,8 +11,8 @@
     },
     "depth": {
       "light": ["./static/fragments/light-style-scan.md"],
-      "deep": ["./static/fragments/deep-style-study.md"],
-      "refresh": ["./static/fragments/profile-refresh.md"]
+      "deep": ["./static/fragments/deep-style-study.md", "./references/journal-profile-schema.md"],
+      "refresh": ["./static/fragments/profile-refresh.md", "./references/journal-profile-schema.md"]
     },
     "output": {
       "manuscript_profile": ["./references/manuscript-profile-schema.md"],

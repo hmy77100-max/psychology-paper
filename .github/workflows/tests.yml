@@ -42,13 +42,23 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends libuv1-dev
+      - name: Read pinned jsonlite version before loading its DLL
+        shell: python {0}
+        run: |
+          import json, os
+          from pathlib import Path
+          data = json.loads(Path("requirements-statistics-r.json").read_text(encoding="utf-8"))
+          version = data["validated_versions"]["packages"]["jsonlite"]
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              print(f"PP_JSONLITE_VERSION={version}", file=env)
       - name: Install optional R profile in the disposable CI library
         shell: Rscript {0}
         run: |
           options(Ncpus = 2L)
-          install.packages(c('jsonlite', 'remotes'), repos='https://cloud.r-project.org')
+          install.packages('remotes', repos='https://cloud.r-project.org')
+          remotes::install_version('jsonlite', version=Sys.getenv('PP_JSONLITE_VERSION'), repos='https://cloud.r-project.org', upgrade='never')
           profile <- jsonlite::fromJSON('requirements-statistics-r.json')$validated_versions$packages
-          for (pkg in names(profile)) remotes::install_version(pkg, version=profile[[pkg]], repos='https://cloud.r-project.org', upgrade='never')
+          for (pkg in setdiff(names(profile), 'jsonlite')) remotes::install_version(pkg, version=profile[[pkg]], repos='https://cloud.r-project.org', upgrade='never')
           for (pkg in names(profile)) {
             if (!requireNamespace(pkg, quietly=TRUE)) stop("R profile package failed to load: ", pkg)
             if (packageVersion(pkg) != package_version(profile[[pkg]])) stop("Unexpected version for ", pkg, ": ", as.character(packageVersion(pkg)))

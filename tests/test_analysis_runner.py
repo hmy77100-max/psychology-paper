@@ -26,6 +26,8 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(info['status'], 'METHOD_CONTRACT')
             self.assertEqual(info['required_model_fields'], ['x', 'y', 'subject_id'])
             self.assertFalse(info['execution_ready'])
+            self.assertEqual(info['runtime_check'], 'NOT_CHECKED')
+            self.assertIn('analysis_runner.py preflight --spec', info['next_action'])
             self.assertIn('subject_id', info['variable_roles'])
             self.assertLess(len(result.stdout), 5000)
             self.assertEqual(list(Path(folder).iterdir()), [])
@@ -34,6 +36,8 @@ class RunnerTests(unittest.TestCase):
         import analysis_contracts as c
         for method in c.METHODS:
             info = c.describe_method(method)
+            self.assertEqual(info['runtime_check'], 'NOT_CHECKED')
+            self.assertEqual(info['backend'], 'R' if method in c.R_METHODS else 'Python')
             for field in info['required_model_fields']:
                 spec = candidate_spec()
                 spec['model'] = {'method': method}
@@ -77,6 +81,28 @@ class RunnerTests(unittest.TestCase):
     def test_entry_exists(self):
         self.assertTrue((ROOT/'scripts/analysis_runner.py').is_file())
 
+    def test_runtime_checks_distinguish_invalid_requests_and_missing_optional_engines(self):
+        from unittest.mock import patch
+        import analysis_runner as runner
+        from test_analysis_methods import extended_spec
+        info = runner.evaluate_runtime_preflight(dict(self.spec, intent="not valid"))
+        self.assertEqual(info["runtime_check"], "NOT_CHECKED")
+        self.assertEqual(info["status"], "INVALID_SPEC")
+        spec = extended_spec()
+        spec.update(data=self.spec["data"], authorization=self.spec["authorization"])
+        spec["execution"] = dict(self.spec.get("execution", {}), rscript=str(self.root / "absent-Rscript"))
+        spec["field_map"] = [dict(spec["field_map"][0], variable="x", column="score"),
+                             dict(spec["field_map"][1], variable="y", column="second")]
+        spec["design"]["variables"] = [v for v in spec["design"]["variables"] if v["name"] in ("x","y")]
+        failed = runner.evaluate_runtime_preflight(spec)
+        self.assertEqual(failed["status"], "DEPENDENCY_UNAVAILABLE", failed)
+        self.assertEqual(failed["runtime_check"], "UNAVAILABLE")
+        with patch.object(runner, "_RBackend", return_value=object()):
+            ready = runner.evaluate_runtime_preflight(spec)
+        self.assertEqual(ready["runtime_check"], "READY", ready)
+        self.assertFalse(ready["result_complete"])
+        self.assertFalse(ready["artifacts"])
+
     @unittest.skipUnless(importlib.util.find_spec('scipy'), 'optional statistics environment')
     def test_candidate_executes_without_formal_source_and_preserves_input(self):
         result = self.call('run')
@@ -84,6 +110,8 @@ class RunnerTests(unittest.TestCase):
         run_path = Path(result['artifacts'][0]['path'])
         run = json.loads(run_path.read_text(encoding='utf-8'))
         self.assertEqual(run['adoption_status'], 'CANDIDATE')
+        self.assertEqual(result['field_selection']['run'], result['artifacts'][0])
+        self.assertIn('APPROVE_CURRENT', result['field_selection']['after_author_choice'])
         self.assertEqual(run['results'][0]['n'], 8)
         self.assertAlmostEqual(run['results'][0]['estimate'], 3.75)
         self.assertEqual(self.data.read_bytes(), self.original)

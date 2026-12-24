@@ -11,6 +11,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import load_skill_resources as loader
+from test_resource_loader import RESOURCE_BUDGET
 
 SUPPLEMENTS = ["conditional_loads.bilingual_sync", "conditional_loads.revision_checks", "conditional_loads.literature_support"]
 
@@ -209,6 +210,32 @@ class ResourceStageTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 with self.assertRaises(api.ReceiptError):
                     api.check_coverage(**self.args(), receipts=bad)
+
+    def test_validation_budget_accepts_24000_without_relaxing_caller_limits(self):
+        api = self.api()
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            skill = root / "skills/example"
+            skill.mkdir(parents=True)
+            source = skill / "guide.md"
+            (skill / "manifest.yaml").write_text(json.dumps({
+                "skill": "example", "always_load": ["guide.md", "guide.md"]
+            }), encoding="utf-8")
+            args = dict(skill="example", selectors=[], plugin_root=root)
+            for size in (12_001, 24_000, 24_001):
+                with self.subTest(size=size):
+                    source.write_text("文" * size, encoding="utf-8")
+                    self.assertEqual(loader.load_skill_resources(**args).total_chars, size)
+                    with self.assertRaises(loader.ResourceBudgetError):
+                        loader.load_skill_resources(**args, max_chars=12_000)
+                    for load, extra in ((loader.load_skill_resources, {}),
+                                        (api.build_plan, {"context_id": "budget"})):
+                        if size > 24_000:
+                            with self.assertRaises(loader.ResourceBudgetError):
+                                load(**args, **extra, max_chars=RESOURCE_BUDGET)
+                        else:
+                            result = load(**args, **extra, max_chars=RESOURCE_BUDGET)
+                            self.assertEqual(result["total_unique_chars"] if extra else result.total_chars, size)
 
     def test_oversize_indivisible_group_is_not_sliced(self):
         api = self.api()

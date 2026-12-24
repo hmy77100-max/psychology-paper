@@ -333,10 +333,17 @@ def _delivery_scope(args, *, complete=True):
         preview = complete and not args.check_coverage and bool((args.author_request or "").strip())
         first = _ordinary_scope(args.project_root, args.author_request or args.language_only_request,
                                 register=True, check_first=preview)
+        scope = {}
         if preview and first:
             names = project_pdf_names(args.project_root)
             if names:
-                return {"project_pdf_names": names}
+                scope["project_pdf_names"] = names
+        if complete:
+            from project_state import journal_guidance, pending_journal
+            sections = {s.removeprefix("axes.section.") for s in args.select if s.startswith("axes.section.")}
+            scope.update(journal_guidance(args.project_root, sections.pop() if len(sections) == 1 else None))
+            scope.update(pending_journal(args.project_root))
+        return scope
     elif complete and POLISH in tasks:
         return {"language_entry": args.polish_entry} if getattr(args, "polish_entry", None) else {}
     elif complete:

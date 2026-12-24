@@ -8,6 +8,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import load_skill_resources as loader
 import resource_stages
+from test_resource_loader import RESOURCE_BUDGET
 
 
 class WritingCollaborationTests(unittest.TestCase):
@@ -66,15 +67,15 @@ class WritingCollaborationTests(unittest.TestCase):
                         direct = loader.load_skill_resources(**args)
                         self.assertIn("references/prose-diagnostics.md", [r.relative_path for r in direct.resources])
                         if task in ("confirmed-polish", "translation"):
-                            self.assertLessEqual(direct.total_chars, 12000)
+                            self.assertLessEqual(direct.total_chars, RESOURCE_BUDGET)
                         else:
-                            plan = resource_stages.build_plan(**args, context_id="diagnostics", max_chars=12000)
+                            plan = resource_stages.build_plan(**args, context_id="diagnostics", max_chars=RESOURCE_BUDGET)
                             self.assertEqual(plan["total_unique_chars"], direct.total_chars)
 
     def test_collaboration_and_authorization_fit_together(self):
         self.selected("psychology-paper", "collaboration")
         result = loader.load_skill_resources(skill="psychology-paper", selectors=["conditional_loads.collaboration", "shared_loads.authorization"])
-        self.assertLessEqual(result.total_chars, 12000)
+        self.assertLessEqual(result.total_chars, RESOURCE_BUDGET)
 
     def test_third_party_notice_retains_license(self):
         path = ROOT / "THIRD_PARTY_NOTICES.md"

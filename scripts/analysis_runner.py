@@ -192,9 +192,12 @@ def _prepare(spec):
 
 def evaluate_runtime_preflight(spec):
     try:
-        return _prepare(spec)[0]
+        result = _prepare(spec)[0]
     except (RunError,OSError,UnicodeError,LookupError,TypeError,ValueError) as exc:
-        return _failure('preflight',spec,exc)
+        result = _failure('preflight',spec,exc)
+    result['runtime_check'] = {'READY_FOR_ANALYSIS': 'READY', 'DEPENDENCY_UNAVAILABLE': 'UNAVAILABLE',
+                               'INVALID_RUNTIME_RESPONSE': 'INVALID_RESPONSE'}.get(result['status'], 'NOT_CHECKED')
+    return result
 
 
 def _failure(operation,spec,exc):
@@ -280,6 +283,12 @@ def run_analysis(spec):
         artifacts=[{'kind':'run','path':str(run_file),'sha256':digest(run_file.read_bytes())}]
         result=response('run','COMPLETED',spec=spec,artifacts=artifacts,complete=True)
         result.update(spec_hash=run['spec_hash'],input_hash=run['input_hash'],run_id=run_id,adoption_status='CANDIDATE')
+        result['field_selection'] = {
+            'run': artifacts[0],
+            'after_author_choice': 'revision_check.py decision --intent APPROVE_CURRENT --save --record - '
+                                   '--author-response "<actual words>" with source, unit (id, spans), run, '
+                                   'selected_results (outcome_id, term_id, contrast_id, fields). '
+                                   'Only the selected fields are confirmed. Prepare the text as a candidate.'}
         if attempt:result['search_summary']=summarize_attempts(output,search_set_id=attempt['analysis_context']['search_set_id'])
         return result
     except (RunError,OSError,UnicodeError,LookupError,TypeError,ValueError,ImportError) as exc:
