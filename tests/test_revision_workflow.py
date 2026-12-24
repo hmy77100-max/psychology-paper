@@ -24,7 +24,8 @@ class RevisionWorkflowTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
+        # Windows TEMP can use an 8.3 alias while the CLI reports the long form.
+        self.root = Path(self.tmp.name).resolve()
         self.original = "第一段原文。\n第二段原文。"
         self.source = self.file("paper.txt", self.original)
         self.extract = self.file("extract.txt", self.original)
@@ -1169,6 +1170,18 @@ class RevisionWorkflowTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "之后手改|changed"):
             self.scope_choose(wide, "整段可以")
         self.assertEqual(revision.read_adopted(self.root, "one")["text"], "之后手改。")
+
+    def test_workspace_index_and_journal_resolve_equivalent_root_spellings(self):
+        from project_state import standalone_journal, local_workspace, write_local_workspace
+        self.standalone_candidate()
+        self.standalone_profile()
+        nested = self.root / "inside"
+        nested.mkdir()
+        alias = nested / ".."
+        self.assertEqual(standalone_journal(alias), standalone_journal(self.root))
+        before, data = local_workspace(alias)
+        write_local_workspace(alias, before, data)
+        self.assertEqual(data, local_workspace(self.root)[1])
 
     def test_indexed_delivery_is_independent_of_drive_relative_paths(self):
         self.standalone_candidate()

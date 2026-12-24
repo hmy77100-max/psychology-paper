@@ -28,7 +28,7 @@ def validate_offsets(spans, length=None):
 
 def local_workspace(root: Path):
     """Share a single position index. Delivery metadata is never author consent."""
-    path = root / ".psychology-paper" / LOCAL_CHOICES
+    path = root.resolve() / ".psychology-paper" / LOCAL_CHOICES
     if path.is_symlink() or path.resolve() != path:
         raise ValueError("Invalid local choices location")
     if not path.exists():
@@ -86,6 +86,7 @@ def write_local_workspace(root, before, data):
     """Writer holds the existing .pp-candidate.lock, including during promotion."""
     from analysis_registry import atomic_write, Conflict
 
+    root = root.resolve()
     directory = root / ".psychology-paper"
     created = not directory.exists()
     directory.mkdir(exist_ok=True)
@@ -134,6 +135,7 @@ def render_json_frontmatter(data: dict[str, Any], body: str) -> str:
 
 def standalone_journal(root: Path) -> dict | None:
     """Allow only explicitly marked standalone records before project intake."""
+    root = root.resolve()
     directory = root / ".psychology-paper"
     if not directory.is_dir() or directory.resolve() != directory:
         raise ValueError("Invalid project directory")
