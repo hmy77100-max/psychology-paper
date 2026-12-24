@@ -1,15 +1,76 @@
 # Psychology Paper
 
-Psychology Paper（PP）是给心理学论文作者用的改稿插件，可以在 Codex 和 Claude Code 中使用。手里有一篇初稿，就可以请它一起看这项研究值得讲什么、现有证据能支持什么，以及怎样把论点写清楚。研究方向、分析结果是否采用、哪些改动写进稿子，都由作者决定。
+Psychology Paper（PP）是一款面向心理学研究者的 Codex 和 Claude Code 改稿插件。你可以从一段初稿开始，和 AI 一起核对文献、复查统计结果、学习目标期刊的写法。每批改稿都能直接编辑，合稿时沿用你选定的版本。研究怎么解释、哪些修改写进终稿，由你决定。
+
+## 改一段论文，实际能改到哪一步？
+
+### 例一　把三篇文献写成一段有重点的综述
+
+**作者说**　“帮我改一下这段综述。”
+
+**原稿示意**
+
+> Matsuda 等（2021）研究了声音从不同方向逼近时的触觉反应。Stone 等（2018）研究了视觉刺激逼近足部时的触觉反应。Serino 等（2015）比较了手部、面部和躯干的触觉反应。
+
+**改稿候选**
+
+> 与远离刺激相比，逼近刺激更容易引发随距离缩短而增强的触觉促进效应。无论声音从前、后、左、右哪个方位逼近，与声源较远时相比，参与者在声源较近时对胸部触觉刺激的反应都更快（Matsuda等，2021）。在足部，只有当视觉刺激向双腿逼近时，参与者的触觉反应才在近距离处加快（Stone等，2018）。不过，远离刺激的作用也取决于触觉刺激的部位。Serino等（2015）发现，声音远离身体时，声源与身体的距离仅调节手部的触觉反应，对面部和躯干未见类似作用。当手放在躯干上时，研究者也未观察到这一效应。
+
+**为什么这样改**　读者先看到三项研究放在一起能说明什么，再看哪种条件会改变这个判断。声音与视觉、胸部与足部的区别仍然保留。最后一句交代了手的位置，避免把特定条件下的结果推广到所有手部触觉任务。
+
+原稿为便于演示重新编写的简例，改稿节选自 Codex 综述实测。可回查 [Matsuda 等的摘要](https://pubmed.ncbi.nlm.nih.gov/34050213/)、[Stone 等的摘要](https://pubmed.ncbi.nlm.nih.gov/29098315/)和 [Serino 等的实验 3、4](https://noel-lab.org/wp-content/uploads/2024/05/serino-2015.pdf#page=4)。这三项结果本身还不能证明反应加快源于防御机制。
+
+### 例二　五篇报告能写成五项独立研究吗？
+
+**作者说**　“我把这篇范围综述的筛选台账也留着。你先看一下方法末尾和结果开头，我觉得这里用‘研究’来数有点别扭，讨论先别动。”
+
+**原稿节选**
+
+> 两个索引共检索到十二项研究，最后纳入五项独立研究。提示抽样和日记记录都有使用。
+
+**改稿节选**
+
+> 最终纳入五篇报告，涉及四组样本。三篇报告采用提示抽样，两篇采用每晚日记。其中一篇提示抽样报告和一篇日记报告记录了同一批参与者在同一周内的走神情况。
+
+**为什么这样改**　核对筛选台账和提取表后，发现两篇报告共用了样本。因此可以分别说明报告数和样本数。要确定独立研究数，还要核对研究之间的对应关系。
+
+本例来自模拟稿件的实际改稿。作者在第一份 TXT 里把方法改成“我们逐篇核对纳入报告，记录研究者如何在日常生活中测量成年人的注意走神。”后来把修改范围扩大到方法和结果两节，这句话仍逐字保留在合稿里。讨论没有改动。
+
+### 例三　均值算对了，结论还站得住吗？
+
+**作者说**　“这份小调查的数字好像不太对。答卷和计分说明都在，你帮我重新算一遍，留个能核对的结果，先别往稿子里写。”
+
+**原稿**
+
+> 九人完成问卷，休息后的恢复感平均为 3.04 分（SD = 0.28）。休息区能够提升学生的恢复感。
+
+**作者看过复算结果后**　“就用你刚算的均值和标准差。你把结果那两句改一下，其他先别动。”
+
+**改稿**
+
+> 共回收 9 份问卷，其中 1 份漏答第 2 题，未计入统计。其余 8 名学生休息后的恢复感平均得分为 3.125 分（SD = 1.208）。
+
+**为什么这样改**　模拟问卷的第三题是“我现在还是觉得筋疲力尽”。按原值计算能复现原稿的数字，按计分说明反向计分后得到上面的结果。学生只在休息后填写一次问卷，没有前测或比较组，数据能描述休息后的感受，无法据此断定休息区带来了改善。
+
+### 怎么接着用，边界在哪里？
+
+| 你可以这样说 | PP 能接着做什么 | 需要你决定或提供什么 |
+| --- | --- | --- |
+| “我想投这个刊。你看看它的综述怎么写，先别改正文。” | 对照范文，给出具体写法与适用条件，确认后保存期刊档案。 | 确认想沿用哪些经验。范文里的习惯和投稿须知分开看。 |
+| “这份问卷的均值好像不对，帮我复算一下。” | 核对反向计分、缺失值与实际样本。选用均值和标准差时，可以单独记录这两个数。 | 提供获准使用的数据和计分说明。复算不代表同意更改正式结果。 |
+| “我在候选里改了一句，方法前面也一起看看。” | 读取现有 TXT。扩大范围时核对手改文字，部分交叠时保留两份供你选择。 | 如果两版各有想留的句子，可以要求先看合在一起的候选。 |
+| “这段可以，其他先照旧。” → “合成终稿吧。” | 先记录所选段落，再按合稿要求读取最新文字。可定位的 Word 原稿生成 DOCX 副本，文本稿可导出 TXT。 | 确认合稿范围。只在聊天里粘贴的文字还需要对应原稿和位置才能自动合稿。 |
+
+以上是使用示例。你可以用自己的话提问。模型有时会漏掉工具调用，重要选择可以让它“读回刚才采纳的那一句”。建议引用也请对照原文核实。
 
 ## 它能帮你做什么
 
 - **选刊与定位。** 结合你的研究设计、主要发现和目标期刊近期发表的同类文章，比较投稿方向，说明这篇稿子对该刊读者能多回答什么问题。
-- **审稿与中英文修改。** 对照方法和结果，找出论证跳步或结论写得过满的句子。每批交付一份可编辑的 TXT。你可以在侧边栏直接修改里面的修改稿，同一批继续用这份文件，下一批另开一份。你要求合稿时，PP 从指定各批的文件取回最后保存的修改稿，生成 Word 副本。
+- **审稿与中英文修改。** 对照方法和结果，找出论证跳步或结论写得过满的句子。每批交付一份可编辑的 TXT。你可以在侧边栏直接修改里面的修改稿，同一批继续用这份文件，下一批另开一份。你要求合稿时，PP 从选定批次的文件取回最后保存的修改稿。
 - **查文献与找回原文。** 为稿里的一句话找依据，回到方法段核对研究实际用了哪一版量表。你可以把选中的文献和 PDF 留到下一篇稿子用，也可以从本机 Zotero 找回当时画的那句话。
 - **看数据还能回答什么。** 比如原稿只报告每个人的平均值，数据却保留了每次选择。PP 可以指出逐次记录还能回答什么、比较合适的方法，在你同意后复算原分析或试算候选模型。
 
-**0.9.0 更新**　核对改稿前后哪些引文发生了变化。先改一段、再转入正式项目时，可以沿用已经在 TXT 里改过的文字。普通安装可以核查交给 PP 的检索记录。只有外部工具主动传回网页检索和打开记录时，PP 才能据此提示遗漏，插件不会自动读取浏览历史。
+**0.10.0 更新**　扩大范围时保留作者手改的文字，采纳和合稿分开处理。可以单独选用统计结果，也可以在正式建项前保存期刊写作经验。普通安装可以核查交给 PP 的检索记录。只有外部工具主动传回网页检索和打开记录时，PP 才能据此提示遗漏，插件不会自动读取浏览历史。
 
 ## 第一次怎么用
 
@@ -22,6 +83,8 @@ Psychology Paper（PP）是给心理学论文作者用的改稿插件，可以�
 **Codex CLI 没有自动选中 PP 时**，可用 `codex features list` 查看 `omit_skill_descriptions`。若该项存在且为 `true`，可用 `codex --disable omit_skill_descriptions` 启动一次会话，让模型看到可用技能的简介。这会增加启动时的文字量，不改全局设置，也不保证模型一定调用 PP。此选项已在 CLI 0.177.1 核对。
 
 **先用稿件副本。** PP 可以检查经它交付的候选，无法强制模型每次都调用插件，也管不到模型用其他工具直接改文件。即使模型说“检查通过”，也可能还没读过你给的论文。下面的话按需选用，用你自己的说法也可以。
+
+**模型可能只读了部分改稿说明。** 即使已经调用 PP，模型有时也会跳过后面的要求，例如没有问你是否想保留原来的写作风格。遇到这种情况，可以直接说“请读完 PP 这次改稿的说明，保留我的语气，接着改这一段”。如果想按目标期刊的写法改，也可以直接告诉它。
 
 ### 想改论证，但不知道哪里缺证据
 
@@ -47,7 +110,7 @@ Psychology Paper（PP）是给心理学论文作者用的改稿插件，可以�
 
 **Codex 最低建议使用配置 / Minimum recommended Codex configuration:** **GPT-5.6-Sol** (`gpt-5.6-sol`), **medium** reasoning effort（中等推理强度）. Claude Code has no evaluated model minimum yet.
 
-Early-stage research assistant. The current release is **0.9.0**. It compares citations across revisions, delivers the checked text directly to TXT, and links existing local batches when you start a full manuscript project. Previous releases remain available from the [release archive](https://github.com/hmy77100-max/psychology-paper/releases).
+Early-stage research assistant. The current release is **0.10.0**. It carries author edits across overlapping revision batches, links selected statistics to the source passage, and keeps approved journal observations available across sessions. Previous releases remain available from the [release archive](https://github.com/hmy77100-max/psychology-paper/releases).
 
 Psychology Paper supports evidence-calibrated psychology manuscript work in Codex and Claude Code. It diagnoses the task, learns the target journal's writing style, audits the manuscript against the study design, prepares bilingual revision candidates, and supports reproducible quantitative-analysis reconstruction. Authors can keep readings across manuscripts and look up highlights in local Zotero. The plugin does not modify source data or manuscript files. A model can skip PP or use other tools to edit files directly. Work on a copy and check the cited passage before adopting a claim.
 
@@ -83,7 +146,7 @@ Review responsibilities and external evidence support are implemented. Methods r
 
 ## GitHub distribution and another Codex computer
 
-For a first installation, download the [0.9.0 ZIP](https://github.com/hmy77100-max/psychology-paper/releases/download/v0.9.0/psychology-paper-0.9.0.zip) and extract it to a permanent folder. With a Codex CLI that supports the bundled marketplace, run these commands from that folder.
+For a first installation, download the [0.10.0 ZIP](https://github.com/hmy77100-max/psychology-paper/releases/download/v0.10.0/psychology-paper-0.10.0.zip) and extract it to a permanent folder. With a Codex CLI that supports the bundled marketplace, run these commands from that folder.
 
 ```sh
 codex plugin marketplace add .
@@ -99,7 +162,7 @@ For a separate marketplace you manage yourself, the following options apply.
 - A public GitHub repository may store the same source after the portability and privacy checks pass.
 - The plugin may run on another computer with Codex by cloning it into a configured local marketplace and installing it through the Codex plugin command.
 
-The repository remains a Codex plugin and is not intended to run independently of Codex. Publishing the source does not upload manuscripts, project-state files, or research data unless a user separately adds those files to the repository.
+PP runs inside Codex or Claude Code. Keep your manuscripts, project files and research data outside the public plugin repository.
 
 On the destination computer, create or choose a local marketplace root, clone the repository into its plugin directory, and make sure the marketplace manifest points to `./plugins/psychology-paper`:
 
@@ -136,7 +199,7 @@ The details command lists the installed skills without sending a prompt. Launch 
 
 ### Load a local copy for one session
 
-The repository contains a minimal Claude Code manifest at `.claude-plugin/plugin.json`. Claude Code uses the existing root `skills/` directory by default, sharing the five Skills, resource manifests and Python helpers with Codex. The wrapper adds no agents, hooks, permission presets or duplicated Skill tree. Codex-specific interface metadata stays in `.codex-plugin/plugin.json`. Both manifests declare version `0.9.0`.
+The repository contains a minimal Claude Code manifest at `.claude-plugin/plugin.json`. Claude Code uses the existing root `skills/` directory by default, sharing the five Skills, resource manifests and Python helpers with Codex. The wrapper adds no agents, hooks, permission presets or duplicated Skill tree. Codex-specific interface metadata stays in `.codex-plugin/plugin.json`. Both manifests declare version `0.10.0`.
 
 From the cloned repository root, use an installed Claude Code CLI for local manifest validation:
 

@@ -1,6 +1,7 @@
 import unittest
 
 from test_review_quality import module
+from test_resource_loader import RESOURCE_BUDGET
 
 
 class ReviewStrategyResourcesTests(unittest.TestCase):
@@ -14,10 +15,10 @@ class ReviewStrategyResourcesTests(unittest.TestCase):
                 result = loader.load_skill_resources(skill='evidence-audit', selectors=[
                     'axes.scope.full', 'axes.risk_threshold.all', 'conditional_loads.' + selector])
                 self.assertTrue(any(r.relative_path.endswith(filename) for r in result.resources))
-                self.assertLessEqual(result.total_chars, 12000)
+                self.assertLessEqual(result.total_chars, RESOURCE_BUDGET)
 
     def test_strategy_stages_can_be_loaded_together_for_compact_review(self):
         result = module('load_skill_resources').load_skill_resources(skill='evidence-audit', selectors=[
             'conditional_loads.contribution_review', 'conditional_loads.revision_options',
             'axes.scope.local'])
-        self.assertLessEqual(result.total_chars, 12000)
+        self.assertLessEqual(result.total_chars, RESOURCE_BUDGET)

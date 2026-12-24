@@ -869,6 +869,26 @@ class RevisionWorkflowTests(unittest.TestCase):
         (self.root / ".psychology-paper" / "PROJECT.md").unlink()
         (self.root / ".psychology-paper").rmdir()
 
+    def standalone_profile(self):
+        profile = self.root / ".psychology-paper" / "JOURNAL_PROFILE.md"
+        profile.parent.mkdir(exist_ok=True)
+        profile.write_text(render_json_frontmatter({
+            "journal_name": "Example", "status": "approved", "scope": "standalone",
+            "observed_style": [{"doi": "10.1111/example", "focus": "synthesis"}]},
+            "Example journal style observations."), encoding="utf-8")
+        return profile
+
+    def init_with_profile(self, profile):
+        created = subprocess.run([sys.executable, "-X", "utf8", "-B",
+            str(Path(revision.__file__).with_name("init_project.py")), "--project-root", str(self.root),
+            "--manuscript", self.source["path"], "--confirm-create", "--mode", "local-edit"],
+            capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(created.returncode, 0, created.stdout + created.stderr)
+        state = revision.load_project(self.root)
+        self.assertEqual(state["journal"], {"name": "Example", "status": "USER_CONFIRMED"})
+        self.assertEqual(revision.resolve(state["optional_state_files"]["journal_profile"], self.root), profile)
+        return state
+
     def pasted_candidate(self):
         root = self.root / "empty"
         root.mkdir()
@@ -1000,6 +1020,213 @@ class RevisionWorkflowTests(unittest.TestCase):
         self.assertEqual(receipt["sha256"], hashlib.sha256(saved).hexdigest())
         self.assertEqual(revision.load_project(self.root)["revision"]["units"][0]["status"], "PENDING")
 
+    def scope_record(self, uid, spans, revision_text):
+        original = revision.passage_at_spans(self.original, spans)
+        review = self.internal_review()
+        review[0]["sources"][0]["observed_support"] = original.splitlines()[0]
+        return dict(self.record, unit=dict(self.unit, id=uid, spans=spans), evidence_review=review,
+                    display_text=f"中文原文\n{original}\n修改后中文\n{revision_text}\n必要说明\n仅核对文内记录。")
+
+    def scope_choose(self, saved, response, **extra):
+        path = self.root / saved["path"]
+        item = dict(unit=saved["unit"], artifact={"path": path.name,
+                    "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}, **extra)
+        return revision._save_live_decision(self.root, item, "APPROVE_CURRENT", response)
+
+    def stat_selection(self):
+        from test_analysis_registry import AnalysisRegistryTests
+        self.standalone_candidate()
+        AnalysisRegistryTests._valid_entry(self.root)
+        run_path = self.root / "analysis-run.json"
+        return dict(source=self.source, unit=dict(id="scores", spans=self.unit["spans"]),
+                    run=dict(path=run_path.name, sha256=hashlib.sha256(run_path.read_bytes()).hexdigest()),
+                    selected_results=[dict(outcome_id="x", term_id="mean", contrast_id="overall",
+                                           fields=["estimate", "sd"])])
+
+    def test_stat_selection_reopens_only_chosen_fields_and_does_not_adopt_text(self):
+        selection = self.stat_selection()
+        self.file("pick.json", json.dumps(selection))
+        pick = self.run_cli("decision", "--intent", "APPROVE_CURRENT", "--save", "--record", "pick.json",
+                            "--author-response", "用均值和标准差。")
+        self.assertEqual(pick.returncode, 0, pick.stdout + pick.stderr)
+        result = json.loads(pick.stdout)
+        self.assertEqual(result["status"], "RESULT_FIELDS_CONFIRMED")
+        self.assertFalse(result["text_adopted"])
+        self.assertEqual(revision.local_choices(self.root)[1], [])
+        again = self.run_cli("decision", "--intent", "READ_ADOPTED", "--unit", result["selection_id"])
+        expected = {"estimate": 2, "sd": 1}
+        self.assertEqual(json.loads(again.stdout)["selected_results"][0]["values"], expected)
+        other = self.scope_record("outside", [[0, 5]], "另一句。")
+        self.assertNotIn("confirmed_results", revision._validate_delivery(other, self.root))
+        saved = revision.save_candidate(self.root, self.record)
+        self.assertEqual(saved["confirmed_results"][0]["selected_results"][0]["values"], expected)
+        self.assertEqual(json.loads((self.root / "analysis-run.json").read_text())["adoption_status"], "CANDIDATE")
+        self.assertEqual(revision.local_choices(self.root)[1], [])
+        self.init_with_profile(self.standalone_profile())
+        self.assertEqual(revision.read_adopted(self.root, result["selection_id"])["selected_results"][0]["values"], expected)
+        (self.root / "analysis-run.json").write_bytes(b"{}")
+        with self.assertRaisesRegex(ValueError, "changed"):
+            revision.read_adopted(self.root, result["selection_id"])
+
+    def test_stat_selection_rejects_unknown_fields_without_recording_consent(self):
+        selection = self.stat_selection()
+        row = selection["selected_results"][0]
+        for change in [dict(selected_results=[]), dict(selected_results=[dict(row, fields=["p"])]),
+                       dict(selected_results=[dict(row, fields=["invented"])]),
+                       dict(selected_results=[dict(row, values={"estimate": 88})]),
+                       dict(selected_results=[dict(row, outcome_id="wrong")]),
+                       dict(run=dict(selection["run"], sha256="1"*64)),
+                       dict(unit=dict(id="scores", spans=[[3, 999]]))]:
+            with self.assertRaises(ValueError):
+                revision._save_live_decision(self.root, dict(selection, **change), "APPROVE_CURRENT", "用均值。")
+        with self.assertRaises(ValueError):
+            revision._save_live_decision(self.root, selection, "APPROVE_CURRENT", "")
+        self.assertFalse((self.root / ".psychology-paper/choices.json").exists())
+
+    def test_stat_selection_and_same_id_text_remain_independent(self):
+        pick = self.stat_selection()
+        pick["unit"]["id"] = self.unit["id"]
+        receipt = revision._save_live_decision(self.root, pick, "APPROVE_CURRENT", "使用这两个数字。")
+        selected = revision.save_candidate(self.root, self.record)
+        self.scope_choose(selected, "这段可以")
+        self.assertEqual(revision.read_adopted(self.root, self.unit["id"])["text"], "合并后的候选。")
+        self.assertEqual(revision.read_adopted(self.root, receipt["selection_id"])["status"], "RESULT_FIELDS_CONFIRMED")
+        pick["unit"]["id"] = "wrong-source"
+        self.init_with_profile(self.standalone_profile())
+        pick["source"] = self.file("different.txt", self.original)
+        with self.assertRaisesRegex(ValueError, "another manuscript"):
+            revision._save_live_decision(self.root, pick, "APPROVE_CURRENT", "用这些数字。")
+
+    def test_expansion_keeps_sidebar_edits_and_adopts_only_explicitly_selected_ranges(self):
+        self.standalone_candidate()
+        self.original = "方法：研究对象。筛选研究。\n\n## 结果\n共五项研究。其余文字。\n\n## 讨论\n讨论照旧。"
+        self.source = self.file("draft.md", self.original)
+        self.record.update(source=self.source, extraction=dict(self.source, source_sha256=self.source["sha256"]))
+        results = self.original.index("共五")
+        first = revision.save_candidate(self.root, self.scope_record("short", [
+            [self.original.index("筛选"), self.original.index("\n")], [results, results+6]], "核台账。\n\n待查。"))
+        old = self.root / first["path"]
+        edited = first["display_text"].replace("核台账。", "台账按报告去重。").encode()
+        old.write_bytes(edited)
+        expanded = self.scope_record("wide", [[0, self.original.index("\n")],
+            [results, self.original.index("\n\n## 讨论")]], "方法有改动。\n\n共五篇报告。")
+        with self.assertRaisesRegex(ValueError, "台账按报告去重"):
+            revision.save_candidate(self.root, expanded)
+        self.assertEqual(len(list(self.root.glob("?????-candidate-*.txt"))), 1)
+        expanded["display_text"] = expanded["display_text"].replace("方法有改动。", "纳入成年人研究。台账按报告去重。")
+        expanded.update(batch_path=old.name, expected_sha256=hashlib.sha256(edited).hexdigest())
+        second = revision.save_candidate(self.root, expanded)
+        self.assertEqual(second["display_text"], expanded["display_text"])
+        self.assertEqual(old.read_bytes(), edited)
+        self.assertNotEqual(first["path"], second["path"])
+        self.assertEqual(revision.local_choices(self.root)[1], [])
+        self.scope_choose(second, "这两段可以，其他照旧。")
+        txt = self.root / second["path"]
+        txt.write_bytes(txt.read_bytes().replace("共五篇报告。".encode(), "五篇，共四组样本。".encode()))
+        request = dict(scope="whole", units=["wide"], keep_unmapped_original=True, output="merged.txt")
+        for reply in ("这版可以，方法和结果就用刚才这份完整的，其他先照旧。", "这段可以，其他先照旧。",
+                      "这版可以，先不合稿。", "后面再合稿吧。"):
+            blocked = revision.authorize_merge(self.root, request, reply, save=True)
+            self.assertEqual(blocked["status"], "MERGE_BLOCKED", blocked)
+            self.assertFalse((self.root / ".psychology-paper" / "PROJECT.md").exists())
+            self.assertFalse((self.root / "merged.txt").exists())
+        receipt = revision.authorize_merge(self.root, request, "合成终稿吧", save=True)
+        self.assertEqual(receipt["status"], "MERGE_AUTHORIZED", receipt)
+        self.assertEqual(len(revision.load_project(self.root)["revision"]["units"]), 1)
+        self.assertEqual(revision.merge_confirmed(self.root)["status"], "MERGED")
+        self.assertEqual((self.root / "merged.txt").read_text("utf8"),
+            "纳入成年人研究。台账按报告去重。\n\n## 结果\n五篇，共四组样本。\n\n## 讨论\n讨论照旧。")
+        revision.snapshot(self.source, self.root)
+        self.assertEqual(old.read_bytes(), edited)
+
+    def test_partial_overlap_requires_version_bound_choice_for_either_side(self):
+        self.standalone_candidate()
+        first = revision.save_candidate(self.root, self.scope_record("first", [[0, 8]], "前一版。"))
+        second = revision.save_candidate(self.root, self.scope_record("next", [[5, 13]], "后一版。"))
+        self.assertEqual(second["overlap_choice_required"][0]["path"], first["path"])
+        for take, other in [(first, second), (second, first)]:
+            with self.assertRaisesRegex(ValueError, "replace_batches"):
+                self.scope_choose(take, "可以。")
+            with self.assertRaises(ValueError):
+                self.scope_choose(take, "选这版", replace_batches=[dict(path=other["path"], sha256="0"*64)])
+        self.scope_choose(first, "交叠的地方按第一份，第二份先不用。",
+                          replace_batches=[dict(path=second["path"], sha256=second["sha256"])])
+        self.assertEqual(revision.read_adopted(self.root, "first")["text"], "前一版。")
+        self.assertEqual((self.root / second["path"]).read_bytes(), second["display_text"].encode())
+        state = self.init_with_profile(self.standalone_profile())
+        self.assertEqual([u["candidate_location"]["path"] for u in state["revision"]["units"]], [first["path"]])
+
+    def test_wider_batch_cannot_take_over_a_changed_or_approved_earlier_version(self):
+        self.standalone_candidate()
+        first = revision.save_candidate(self.root, self.scope_record("one", [[0, 6]], "定稿内容。"))
+        self.scope_choose(first, "这句话好了")
+        with self.assertRaisesRegex(ValueError, "定稿内容"):
+            revision.save_candidate(self.root, self.scope_record("all", [[0, 13]], "改丢了。"))
+        wide = revision.save_candidate(self.root, self.scope_record("all", [[0, 13]], "定稿内容。又一段。"))
+        self.assertEqual(revision.read_adopted(self.root, "one")["text"], "定稿内容。")
+        old = self.root / first["path"]
+        old.write_bytes(old.read_bytes().replace("定稿内容".encode(), "之后手改".encode()))
+        with self.assertRaisesRegex(ValueError, "之后手改|changed"):
+            self.scope_choose(wide, "整段可以")
+        self.assertEqual(revision.read_adopted(self.root, "one")["text"], "之后手改。")
+
+    def test_indexed_delivery_is_independent_of_drive_relative_paths(self):
+        self.standalone_candidate()
+        record = self.scope_record("first", [[0, 8]], "改定。")
+        with patch.object(revision.os.path, "relpath", side_effect=ValueError("different drives")):
+            saved = revision.save_candidate(self.root, record)
+        self.assertIn("path", saved, saved)
+        entry = revision.local_workspace(self.root)[1]["candidates"][saved["path"]]
+        self.assertTrue((self.root / entry["source"]).samefile(self.source["path"]))
+
+    def test_indexed_locations_reject_damaged_span_and_fingerprint(self):
+        self.standalone_candidate()
+        saved = revision.save_candidate(self.root, self.scope_record("first", [[0, 8]], "改定。"))
+        index = self.root / ".psychology-paper" / "choices.json"
+        original = json.loads(index.read_text("utf8"))
+        for field, value in (("spans", [[6, 4]]), ("spans", [["0", 8]]), ("spans", []),
+                             ("original", "wrong"), ("source", "")):
+            bad = copy.deepcopy(original)
+            bad["candidates"][saved["path"]][field] = value
+            index.write_text(json.dumps(bad), encoding="utf8")
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, "candidate index"):
+                revision.local_workspace(self.root)
+
+    def test_indexed_delivery_distinguishes_source_and_output_in_merge_request(self):
+        word = {"scope": "whole", "output": "final.docx"}
+        txt = {"scope": "whole", "output": "final.txt"}
+        for request, reply in ((word, "把我改好的 TXT 合成 Word 终稿。"), (txt, "将 Word 原文合成 TXT 终稿。")):
+            revision._require_file_request(request, reply)
+        for request, reply in ((txt, "合并第一段里的两句话。"), (txt, "只合并第一段。"),
+                               (txt, "把我改好的 TXT 合成 Word 终稿。"), (word, "将 Word 原文合成 TXT 终稿。")):
+            with self.subTest(reply=reply), self.assertRaises(ValueError):
+                revision._require_file_request(request, reply)
+
+    def test_indexed_adoption_reuses_verified_offsets_without_guessing_repeated_text(self):
+        self.standalone_candidate()
+        self.original = "相同。\n" * 10100
+        self.source = self.file("draft.md", self.original)
+        self.record.update(source=self.source, extraction=dict(self.source, source_sha256=self.source["sha256"]))
+        start = self.original.rfind("相同。")
+        part = revision.save_candidate(self.root, self.scope_record("last", [[start, start+3]], "只改最后一处。"))
+        self.scope_choose(part, "保留这一处")
+        request = dict(scope="whole", units=["last"], keep_unmapped_original=True, output="merged.txt")
+        receipt = revision.authorize_merge(self.root, request, "合成终稿吧", save=True)
+        self.assertEqual(receipt["status"], "MERGE_AUTHORIZED", receipt)
+        self.assertEqual(revision.merge_confirmed(self.root)["status"], "MERGED")
+        self.assertEqual((self.root / "merged.txt").read_text("utf8"), self.original[:start]+"只改最后一处。\n")
+
+    def test_indexed_expansion_blocks_two_overlapping_adoptions_without_discarding_either_file(self):
+        self.standalone_candidate()
+        first = revision.save_candidate(self.root, self.scope_record("one", [[0, 6]], "保留内容。"))
+        other = revision.save_candidate(self.root, self.scope_record("two", [[0, 13]], "保留内容。另一段。"))
+        decisions = [{"intent":"APPROVE_CURRENT","record":dict(unit=s["unit"], artifact={
+            "path":s["path"], "sha256":s["sha256"]})} for s in [other, first]]
+        with self.assertRaises(ValueError):
+            revision._save_live_decision(self.root, {"decisions":decisions}, "BATCH", "两个都行。")
+        self.assertEqual(revision.local_choices(self.root)[1], [])
+        self.assertTrue(all((self.root/s["path"]).is_file() for s in [first, other]))
+
     def test_standalone_save_returns_the_one_complete_txt_and_preserves_author_edits(self):
         self.standalone_candidate()
         self.file("record.json", json.dumps(self.record))
@@ -1010,7 +1237,13 @@ class RevisionWorkflowTests(unittest.TestCase):
         path = self.root / receipt["path"]
         self.assertEqual(receipt["status"], "CANDIDATE_SAVED")
         self.assertFalse(receipt["scientific_verification"])
-        self.assertEqual(set(self.root.iterdir()) - before, {path})
+        folder = self.root / ".psychology-paper"
+        self.assertEqual(set(self.root.iterdir()) - before, {path, folder})
+        self.assertEqual(set(folder.iterdir()), {folder / "choices.json"})
+        _, index = revision.local_workspace(self.root)
+        self.assertEqual(index["approved_decisions"], [])
+        self.assertEqual(index["candidates"][path.name]["spans"], self.unit["spans"])
+        self.assertNotIn("合并后的候选", str(index))
         self.assertRegex(path.name, r"^10000-.*\.txt$")
         self.assertEqual(receipt["display_text"], self.record["display_text"])
         self.assertEqual(path.read_bytes(), receipt["display_text"].encode())
@@ -1029,7 +1262,9 @@ class RevisionWorkflowTests(unittest.TestCase):
         self.record.update(expected_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
         self.assertEqual(revision.save_candidate(self.root, self.record)["path"], path.name)
         self.assertEqual(path.read_bytes(), self.record["display_text"].encode())
-        self.assertEqual(set(self.root.iterdir()) - before, {path})
+        self.assertEqual(set(self.root.iterdir()) - before, {path, folder})
+        self.assertEqual(revision.local_choices(self.root)[1], [])
+        self.assertNotIn("作者补了一句", (folder / "choices.json").read_text(encoding="utf8"))
 
     def test_standalone_numbers_bind_source_path_version_and_spans(self):
         self.standalone_candidate()
@@ -1073,14 +1308,114 @@ class RevisionWorkflowTests(unittest.TestCase):
                 revision.save_candidate(self.root, self.record)
         self.assertEqual(write.call_count, 1)
 
+    def test_standalone_profile_preserves_passage_registration_and_author_edits_on_init(self):
+        from review_evidence import passage_papers
+        self.isolate_scope()
+        os.environ.pop("PP_HOST_REVIEW", None)
+        self.standalone_candidate()
+        papers = [f"10.1111/test-{n}" for n in range(5)]
+        passage_papers(self.root, self.original, register=papers, issue="scope")
+        note = self.record["evidence_review"][0]
+        note.update(issue_id="scope", question="是否支持因果推断？", action="read",
+                    search_note="核对五篇研究的结果段", conclusion="仅报告相关，不在正文增加因果论断和引文。",
+                    coverage_limit="仅核对结果段", stop_reason="五篇均只报告相关关系",
+                    revised_span="合并后的候选。", evidence_status="BOUNDED", sources=[], citation_use=[])
+        self.record["evidence_issues"] = ["scope"]
+        self.record["display_text"] += note["conclusion"] + "\r\n"
+        for i, doi in enumerate(papers):
+            note["sources"].append({"source_id": str(i), "reference": doi, "access_level": "excerpt",
+                                    "locator": "结果段", "observed_support": "两者相关", "relation": "qualifies",
+                                    "applicability": "相关关系"})
+            self.record["display_text"] += f"{doi} 结果段 两者相关\r\n"
+        # Creating a profile must preserve the same passage scope for delivery.
+        self.assertEqual(revision.validate_candidate(self.record, self.root), [])
+        profile = self.standalone_profile()
+        original_profile = profile.read_bytes()
+        self.assertEqual(revision.validate_candidate(self.record, self.root), [])
+        saved = revision.save_candidate(self.root, self.record)
+        self.assertEqual(saved["retrieval_scope"]["pp_registered"], 5)
+        self.assertEqual(set(profile.parent.iterdir()), {profile, profile.parent / "choices.json"})
+        self.assertEqual(revision.local_choices(self.root)[1], [])
+        path = self.root / saved["path"]
+        self.assertEqual(path.read_bytes(), self.record["display_text"].encode())
+        edited = saved["display_text"].replace("合并后的候选。", "作者改定。").encode()
+        path.write_bytes(edited)
+        state = self.init_with_profile(profile)
+        unit, = state["revision"]["units"]
+        self.assertEqual(unit["candidate_location"], {"path": saved["path"], "heading": "修改后中文"})
+        self.assertEqual(unit["status"], "PENDING")
+        self.assertEqual(path.read_bytes(), edited)
+        # Only the ownership marker changes on promotion. A missing PROJECT.md
+        # must not silently reopen a formally managed manuscript as a local edit.
+        self.assertEqual(profile.read_bytes(), original_profile.replace(b'"standalone"', b'"project"'))
+        (profile.parent / "PROJECT.md").unlink()
+        with self.assertRaises(ValueError):
+            revision.save_candidate(self.root, self.record)
+        revision.snapshot(self.source, self.root)
+
+    def test_journal_missing_preview_or_failed_first_write_does_not_block_retry(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            directory = root / ".psychology-paper"
+            record = {"journal_name": "Example", "display_text": "Preview", "observed_style": []}
+            with self.assertRaises(ValueError):
+                revision.save_journal(root, {"sha256": "missing"}, "APPROVE_CURRENT", "好")
+            self.assertFalse(directory.exists())
+            with patch("analysis_registry.atomic_write", side_effect=PermissionError("locked")):
+                with self.assertRaises(PermissionError):
+                    revision.save_journal(root, record)
+            self.assertFalse(directory.exists())
+            self.assertEqual(revision.save_journal(root, record)["status"], "JOURNAL_CANDIDATE")
+
+    def test_journal_failed_project_commit_preserves_old_approval_and_retry(self):
+        from analysis_registry import atomic_write
+        state_file = self.root / ".psychology-paper" / "PROJECT.md"
+        active = state_file.with_name("JOURNAL_PROFILE.md")
+        for previous in (None, self.profile.read_bytes()):
+            with self.subTest(previous=bool(previous)):
+                self.state["optional_state_files"]["journal_profile"] = str(active) if previous else None
+                if previous:
+                    active.write_bytes(previous)
+                state_file.write_text(render_json_frontmatter(self.state, "existing"), encoding="utf-8")
+                before = state_file.read_bytes()
+                draft = revision.save_journal(self.root, {"journal_name":"Example", "display_text":"Read this.",
+                                                          "observed_style":[]})
+                args = (self.root, {"sha256":draft["sha256"]}, "APPROVE_CURRENT", "同意")
+                def busy(path, *params):
+                    if path == state_file:
+                        raise PermissionError("locked")
+                    atomic_write(path, *params)
+                with patch("analysis_registry.atomic_write", side_effect=busy):
+                    with self.assertRaises(PermissionError):
+                        revision.save_journal(*args)
+                self.assertEqual(active.read_bytes() if active.exists() else None, previous)
+                self.assertEqual(state_file.read_bytes(), before)
+                self.assertEqual(revision.save_journal(*args)["display_text"], draft["display_text"])
+
+    def test_standalone_profile_can_be_inherited_before_any_local_save(self):
+        self.standalone_candidate()
+        state = self.init_with_profile(self.standalone_profile())
+        self.assertEqual(state["revision"]["units"], [])
+
     def test_incomplete_or_invalid_project_cannot_be_treated_as_standalone(self):
         self.inline_candidate()
         project = self.root / ".psychology-paper" / "PROJECT.md"
-        project.unlink()
-        for state in (None, "bad data", render_json_frontmatter({**self.state, "schema": "wrong"}, "")):
-            if state is not None:
+        profile = project.with_name("JOURNAL_PROFILE.md")
+        wrong = render_json_frontmatter({**self.state, "schema": "wrong"}, "")
+        for state, kind in ((None, None), ("bad data", None), (wrong, None), (None, "legacy"),
+                            (None, "draft"), ("bad data", "standalone"), (wrong, "standalone")):
+            if kind == "legacy":
+                profile.write_bytes(self.profile.read_bytes())
+            elif kind == "draft":
+                profile.write_text(render_json_frontmatter({"journal_name": "Example", "status": "draft"},
+                                                          "Unconfirmed observations."), encoding="utf-8")
+            elif kind == "standalone":
+                self.standalone_profile()
+            if state is None:
+                project.unlink(missing_ok=True)
+            else:
                 project.write_text(state, encoding="utf-8")
-            with self.subTest(state=state):
+            with self.subTest(state=state, profile=kind):
                 before = set(self.root.rglob("*"))
                 self.assertTrue(revision.validate_candidate(self.record, self.root))
                 with self.assertRaises((ValueError, OSError)):
@@ -1128,6 +1463,261 @@ class RevisionWorkflowTests(unittest.TestCase):
         self.assertNotEqual(first["path"], second_saved["path"])
         self.assertIn("作者改后的第一批。", first_file.read_text(encoding="utf-8"))
         self.assertEqual({p.name for p in (self.root / ".psychology-paper").iterdir()}, {"PROJECT.md"})
+
+    def local_word_choice(self):
+        source, output = self.word_project()
+        self.standalone_candidate()
+        self.record.update(unit={**self.record["unit"], "id": "local1"},
+            display_text="中文原文\n第一段原文。\n修改后中文\n第一段候选。\n必要说明\n提出改写。")
+        saved = revision.save_candidate(self.root, self.record)
+        path = self.root / saved["path"]
+        path.write_bytes(path.read_bytes().replace("候选。".encode(), "作者手改。".encode()))
+        revision._save_live_decision(self.root, {"unit": saved["unit"], "artifact": {
+            "path": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}},
+            "APPROVE_CURRENT", "这段可以，其他先照旧。")
+        request = dict(scope="whole", units=["local1"], keep_unmapped_original=True, output=output.name)
+        self.file("merge.json", json.dumps(request))
+        return source, path, output, request
+
+    def try_local_merge(self, reply="合成终稿吧", *, save=True):
+        return self.run_cli("decision", "--intent", "AUTHORIZE_MERGE", "--author-response", reply,
+                            "--record", "merge.json", *(["--save"] if save else []))
+
+    def test_merge_entry_standalone_reopens_author_txt_before_word_delivery(self):
+        source, txt, output, _ = self.local_word_choice()
+        profile = self.standalone_profile()
+        original = source.read_bytes()
+        before = {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
+        preview = self.try_local_merge(save=False)
+        self.assertEqual(preview.returncode, 0, preview.stdout)
+        self.assertEqual(json.loads(preview.stdout)["status"], "PROPOSED")
+        self.assertIn("--save", json.loads(preview.stdout)["next_action"])
+        self.assertEqual(before, {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()})
+        self.assertEqual(revision.merge_confirmed(self.root)["status"], "MERGE_BLOCKED")
+        reply = self.try_local_merge()
+        self.assertEqual(reply.returncode, 0, reply.stdout)
+        self.assertEqual(json.loads(reply.stdout)["status"], "MERGE_AUTHORIZED")
+        self.assertFalse(output.exists())
+        state = revision.load_project(self.root)
+        self.assertEqual(state["journal"]["name"], "Example")
+        self.assertIn("Example journal style observations.", profile.read_text(encoding="utf8"))
+        unit, = state["revision"]["units"]
+        approval = state["revision"]["merge_approval"]
+        self.assertEqual(unit["candidate_location"]["path"], txt.name)
+        self.assertEqual(unit["status"], "APPROVED")
+        self.assertEqual(approval["request"]["units"], [unit["id"]])
+        self.assertEqual(approval["author_response"], "合成终稿吧")
+        self.assertEqual(revision.read_adopted(self.root, unit["id"])["text"], "第一段作者手改。")
+        txt.write_bytes(txt.read_bytes().replace("作者手改".encode(), "作者再次手改".encode()))
+        delivery = self.run_cli("decision", "--intent", "MERGE_CONFIRMED")
+        self.assertEqual(delivery.returncode, 0, delivery.stdout)
+        self.assertEqual(json.loads(delivery.stdout)["status"], "MERGED")
+        self.assertEqual(source.read_bytes(), original)
+        self.assertEqual(list(self.root.glob("?????-candidate-*.txt")), [txt])
+        with ZipFile(output) as doc:
+            xml = doc.read("word/document.xml").decode()
+            self.assertIn("作者再次手改。", xml)
+            self.assertIn("CITATION Demo2026", xml)
+            self.assertIn("表内原值", xml)
+
+    def test_merge_entry_declines_unverified_local_scope_without_publishing(self):
+        _, txt, output, request = self.local_word_choice()
+        folder = self.root / ".psychology-paper"
+        prior = (folder / "choices.json").read_bytes()
+        for reply, change in [("这段可以", {}), ("先不要合稿", {}), ("合成终稿吧", {"units": ["unknown"]}),
+                              ("合成终稿吧", {"keep_unmapped_original": False}),
+                              ("合成终稿吧", {"units": []}), ("合成终稿吧", {"output": "sample.docx"}),
+                              ("合成终稿吧", {"text": "替代内容"})]:
+            with self.subTest(reply=reply, change=change):
+                self.file("merge.json", json.dumps({**request, **change}))
+                res = self.try_local_merge(reply)
+                self.assertNotEqual(res.returncode, 0, res.stdout)
+                self.assertEqual(json.loads(res.stdout)["status"], "MERGE_BLOCKED")
+                self.assertEqual((folder / "choices.json").read_bytes(), prior)
+                self.assertFalse((folder / "PROJECT.md").exists())
+                self.assertFalse(output.exists())
+        self.file("merge.json", json.dumps(request))
+        txt.unlink()
+        self.assertNotEqual(self.try_local_merge().returncode, 0)
+        self.assertFalse((folder / "PROJECT.md").exists())
+
+    def test_merge_entry_standalone_cannot_guess_source_or_recover_changed_source(self):
+        source, _, output, _ = self.local_word_choice()
+        other = self.root / "another.docx"
+        other.write_bytes(source.read_bytes())
+        result = self.try_local_merge()
+        self.assertIn("DOCX", result.stdout)
+        self.assertNotEqual(result.returncode, 0)
+        other.unlink()
+        with ZipFile(source, "a") as z:
+            z.writestr("different", "version")
+        result = self.try_local_merge()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.root / ".psychology-paper/PROJECT.md").exists())
+        self.assertFalse(output.exists())
+
+    def test_merge_entry_standalone_never_includes_pending_batches(self):
+        _, txt, output, request = self.local_word_choice()
+        original = "第二段原文。"
+        self.record.update(unit={**self.record["unit"], "id": "local2", "spans": [[7, 13]]},
+            display_text=f"中文原文\n{original}\n修改后中文\n未经确认。\n必要说明\n新候选。")
+        pending = revision.save_candidate(self.root, self.record)
+        new_path = self.root / pending["path"]
+        self.file("merge.json", json.dumps({**request, "units": [txt.stem, new_path.stem]}))
+        self.assertNotEqual(self.try_local_merge().returncode, 0)
+        self.assertFalse((self.root / ".psychology-paper/PROJECT.md").exists())
+        self.file("merge.json", json.dumps({**request, "units": [txt.stem], "original_units": [new_path.stem]}))
+        saved = self.try_local_merge()
+        self.assertEqual(saved.returncode, 0, saved.stdout)
+        self.assertEqual(revision.merge_confirmed(self.root)["status"], "MERGED")
+        with ZipFile(output) as doc:
+            xml = doc.read("word/document.xml").decode()
+            self.assertNotIn("未经确认。", xml)
+            self.assertIn("第二段原文。", xml)
+
+    def test_merge_entry_standalone_rolls_back_profile_on_commit_failure(self):
+        _, _, output, _ = self.local_word_choice()
+        profile = self.standalone_profile()
+        prior = profile.read_bytes()
+        import analysis_registry
+        write = analysis_registry.atomic_write
+        def fail(path, contents, expected):
+            if path.name == "PROJECT.md":
+                raise OSError("simulated commit failure")
+            return write(path, contents, expected)
+        with patch("analysis_registry.atomic_write", side_effect=fail):
+            args = ["decision", "--project-root", str(self.root), "--intent", "AUTHORIZE_MERGE",
+                    "--record", "merge.json", "--author-response", "合成终稿吧", "--save"]
+            with patch("builtins.print") as call:
+                self.assertNotEqual(revision.main(args), 0)
+                self.assertIn("simulated commit failure", str(call.call_args))
+        self.assertFalse((profile.parent / "PROJECT.md").exists())
+        self.assertEqual(profile.read_bytes(), prior)
+        self.assertFalse(output.exists())
+        self.assertEqual(revision.read_adopted(self.root, "local1")["text"], "第一段作者手改。")
+
+    def test_merge_entry_standalone_does_not_fallback_from_existing_corrupt_project(self):
+        _, _, output, _ = self.local_word_choice()
+        p = self.root / ".psychology-paper/PROJECT.md"
+        p.write_bytes(b"invalid")
+        self.assertNotEqual(self.try_local_merge().returncode, 0)
+        self.assertEqual(p.read_bytes(), b"invalid")
+        self.assertFalse(output.exists())
+
+    def test_choice_before_project_uses_live_txt_during_word_handoff(self):
+        source, output = self.word_project()
+        self.standalone_candidate()
+        original = "第二段原文。"
+        ref = self.file("snippet.txt", original)
+        self.record.update(extraction={**ref, "source_sha256": self.source["sha256"]},
+            unit={**self.unit, "id": "intro2", "spans": [[0, len(original)]]},
+            display_text=f"中文原文\n{original}\n修改后中文\n建议。\n必要说明\n改写。")
+        rec = revision.save_candidate(self.root, self.record)
+        path = self.root / rec["path"]
+        path.write_bytes(path.read_bytes().replace("建议".encode(), "作者修改".encode()))
+        item = {"unit": rec["unit"], "artifact": {"path": path.name,
+                "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}}
+        self.file("choice.json", json.dumps(item))
+        result = self.run_cli("decision", "--save", "--intent", "APPROVE_CURRENT",
+                              "--record", "choice.json", "--author-response", "这段可以，其他先照旧。")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(json.loads(result.stdout)["status"], "CHOICE_RECORDED")
+        self.assertFalse(output.exists())
+        folder = self.root / ".psychology-paper"
+        self.assertFalse((folder / "PROJECT.md").exists())
+        self.assertNotIn("作者修改", (folder / "choices.json").read_text(encoding="utf8"))
+        self.assertEqual(revision.read_adopted(self.root, rec["unit"])["text"], "作者修改。")
+        path.write_bytes(path.read_bytes().replace("作者修改".encode(), "再次改定".encode()))
+        create = subprocess.run([sys.executable, str(Path(revision.__file__).with_name("init_project.py")),
+            "--project-root", str(self.root), "--manuscript", str(source),
+            "--confirm-create", "--mode", "local-edit"], capture_output=True)
+        self.assertEqual(create.returncode, 0, create.stderr)
+        plan = revision.load_project(self.root)["revision"]
+        unit, = plan["units"]
+        self.assertEqual(unit["candidate_location"]["path"], path.name)
+        self.assertEqual(unit["status"], "APPROVED")
+        self.assertEqual(unit["spans"], [[7, 13]])
+        self.assertEqual(revision.read_adopted(self.root, unit["id"])["text"], "再次改定。")
+        self.assertNotIn("merge_approval", plan)
+        self.assertEqual(list(self.root.glob("?????-candidate-*.txt")), [path])
+        req = dict(scope="whole", units=[unit["id"]], keep_unmapped_original=True, output=output.name)
+        self.file("merge.json", json.dumps(req))
+        auth = self.run_cli("decision", "--save", "--intent", "AUTHORIZE_MERGE",
+                            "--record", "merge.json", "--author-response", "合成终稿吧，其他照原稿。")
+        self.assertEqual(auth.returncode, 0, auth.stdout)
+        self.assertEqual(revision.merge_confirmed(self.root)["status"], "MERGED")
+        with ZipFile(output) as archive:
+            xml = archive.read("word/document.xml").decode()
+            self.assertIn("再次改定。", xml)
+            self.assertIn("CITATION Demo2026", xml)
+            self.assertIn("表内原值", xml)
+
+    def test_choice_failure_never_reports_adoption(self):
+        self.standalone_candidate()
+        rec = revision.save_candidate(self.root, self.record)
+        before = revision.local_choices(self.root)
+        self.file("bad.json", json.dumps({"unit": rec["unit"],
+            "artifact": {"path": rec["path"], "sha256": "0"*64}}))
+        fail = self.run_cli("decision", "--save", "--intent", "APPROVE_CURRENT",
+                            "--record", "bad.json", "--author-response", "这段可以")
+        self.assertNotEqual(fail.returncode, 0)
+        self.assertEqual(json.loads(fail.stdout)["status"], "CHOICE_NOT_CONFIRMED")
+        self.assertFalse(json.loads(fail.stdout)["adoption_confirmed"])
+        self.assertEqual(revision.local_choices(self.root), before)
+        self.assertEqual(before[1], [])
+
+    def test_standalone_choice_missing_or_changed_txt_does_not_create_partial_project(self):
+        self.standalone_candidate()
+        rec = revision.save_candidate(self.root, self.record)
+        path = self.root / rec["path"]
+        choice = {"unit": rec["unit"], "artifact": {"path": rec["path"], "sha256": rec["sha256"]}}
+        revision._save_live_decision(self.root, choice, "APPROVE_CURRENT", "这段可以")
+        for mode in ("changed original", "missing"):
+            with self.subTest(mode=mode):
+                if mode == "missing":
+                    path.unlink()
+                else:
+                    path.write_bytes(path.read_bytes().replace("第一段原文".encode(), "改错了".encode()))
+                create = subprocess.run([sys.executable, str(Path(revision.__file__).with_name("init_project.py")),
+                    "--project-root", str(self.root), "--manuscript", self.source["path"],
+                    "--confirm-create"], capture_output=True)
+                self.assertNotEqual(create.returncode, 0)
+                self.assertFalse((self.root / ".psychology-paper/PROJECT.md").exists())
+                self.assertTrue((self.root / ".psychology-paper/choices.json").exists())
+
+    def test_local_choice_preserves_journal_and_rejects_failed_write(self):
+        self.standalone_candidate()
+        rec = revision.save_candidate(self.root, self.record)
+        choice = {"unit": rec["unit"], "artifact": {"path": rec["path"], "sha256": rec["sha256"]}}
+        with patch("analysis_registry.atomic_write", side_effect=OSError("write failed")), self.assertRaises(OSError):
+            revision._save_live_decision(self.root, choice, "APPROVE_CURRENT", "这段可以")
+        self.assertFalse(revision._has_project(self.root))
+        profile = self.standalone_profile()
+        prior = profile.read_bytes()
+        with patch("analysis_registry.atomic_write", return_value=None), self.assertRaises(ValueError):
+            revision._save_live_decision(self.root, choice, "APPROVE_CURRENT", "这段可以")
+        with self.assertRaises(ValueError):
+            revision.read_adopted(self.root, rec["unit"])
+        result = revision._save_live_decision(self.root, choice, "RETAIN_CURRENT", "保留原文")
+        self.assertFalse(result["adoption_confirmed"])
+        self.assertEqual(revision.read_adopted(self.root, rec["unit"])["text"], self.original)
+        self.assertEqual(profile.read_bytes(), prior)
+        state = self.init_with_profile(profile)
+        self.assertEqual(state["revision"]["units"][0]["status"], "RETAINED")
+
+    def test_word_snippets_with_local_offsets_do_not_share_the_same_txt(self):
+        self.word_project()
+        self.standalone_candidate()
+        def save(part):
+            ref = self.file("snippet.txt", part)
+            self.record.update(extraction={**ref, "source_sha256": self.source["sha256"]},
+                unit={**self.unit, "spans": [[0, len(part)]]},
+                display_text=f"中文原文\n{part}\n修改后中文\n建议。\n必要说明\n改写。")
+            return revision.save_candidate(self.root, self.record)
+        a = save("第一段原文。")
+        b = save("第二段原文。")
+        self.assertNotEqual(a["path"], b["path"])
+        self.assertEqual(save("第一段原文。")["path"], a["path"])
 
     def test_handoff_live_choice_and_latest_sidebar_text_survive_reopen(self):
         self.standalone_candidate()

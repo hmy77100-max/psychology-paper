@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 from pathlib import Path
+from test_resource_loader import RESOURCE_BUDGET
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -233,6 +234,58 @@ class ReviewEvidenceTests(unittest.TestCase):
         from review_evidence import citation_changes
         self.assertEqual(citation_changes("根据王明等人（2019）的发现。", "发现（王明等，2019）。")["removed"], [])
         self.assertEqual(citation_changes("", "使用软件 SPSS（2020）。研究时期（2018）及以后。")["added"], [])
+
+    def test_enumerated_authors_keep_the_full_list_in_both_citation_forms(self):
+        from review_evidence import citation_changes
+        old = "Chen、Wu等（2019）与Wu等（2019）报告。Chen、Wu等人（2019）还指出。"
+        new = "结果一致（Chen、Wu等，2019；Wu et al., 2019）。"
+        self.assertEqual(citation_changes(old, new), {
+            "retained": ["Chen & Wu et al. 2019", "Wu et al. 2019"],
+            "added": [], "removed": [], "fewer_mentions": {"Chen & Wu et al. 2019": [2, 1]}})
+        diff = citation_changes(new, "结果一致（Chen、Li等，2019；Wu等，2019）。")
+        self.assertEqual(diff["removed"], ["Chen & Wu et al. 2019"])
+        self.assertEqual(diff["added"], ["Chen & Li et al. 2019"])
+        self.assertEqual(citation_changes("张明、李华、陈平等（2021）报告。",
+                                          "结论（张明、李华与陈平等，2021）。")["retained"],
+                         ["张明 & 李华 & 陈平 et al. 2021"])
+
+    def test_name_particles_keep_surnames_in_groups_and_standalone_fragments(self):
+        from review_evidence import citation_changes
+        old = "结果（Wood, 2018; di Marco & García, 2019；van der Meer等，2020a，2020b）。"
+        new = "Wood (2018) reported. di Marco和García（2019）与van der Meer等（2020a）也发现。"
+        self.assertEqual(citation_changes(old, new), {
+            "retained": ["Wood 2018", "di Marco & García 2019", "van der Meer et al. 2020a"],
+            "added": [], "removed": ["van der Meer et al. 2020b"]})
+        self.assertEqual(citation_changes("", "López & de la Cruz, 2015")["added"],
+                         ["López & de la Cruz 2015"])
+        self.assertEqual(citation_changes("（如van den Berg, 2017）", "Berg（2017）")["removed"],
+                         ["van den Berg 2017"])
+        self.assertEqual(citation_changes("", "Reported by Smith (2015). (the sample, 2020)")["added"],
+                         ["Smith 2015"])
+
+    def test_enumeration_does_not_capture_prose_before_names_or_years(self):
+        from review_evidence import citation_changes
+        self.assertEqual(citation_changes("根据陈刚、孙明等（2010）提出的解释。",
+                                          "结果（陈刚、孙明等，2010）。")["retained"],
+                         ["陈刚 & 孙明 et al. 2010"])
+        self.assertEqual(citation_changes("", "第一、Martin等（2021）指出。")["added"],
+                         ["Martin et al. 2021"])
+        self.assertEqual(citation_changes("", "分组、测量（2020）及数据（均值、标准差，2020）。")["added"], [])
+        self.assertEqual(citation_changes("孙明等（2010）与陈刚、周敏等（2011）分别报告。",
+                                          "发现（孙明等，2010；陈刚、周敏等，2011）。")["retained"],
+                         ["孙明 et al. 2010", "陈刚 & 周敏 et al. 2011"])
+
+    def test_multiauthor_reformatting_preserves_checks_for_real_omissions(self):
+        from review_evidence import _change_errors
+        before = "Ortiz、de Sousa等（2018）发现。实验验证了该差异（Ruiz & von Braun, 2020）。"
+        after = "实验验证了该差异（Ortiz、de Sousa等，2018；Ruiz & von Braun, 2020）。"
+        report = {}
+        self.assertEqual(_change_errors([], before, after, "", report), [])
+        self.assertEqual(report["citation_changes"]["retained"],
+                         ["Ortiz & de Sousa et al. 2018", "Ruiz & von Braun 2020"])
+        missing = after.replace("；Ruiz & von Braun, 2020", "")
+        self.assertIn("Missing from revised body: Ruiz & von Braun 2020",
+                      str(_change_errors([], before, missing, "", {})))
 
     def test_new_body_source_cannot_hide_in_notes_or_unrelated_citation_use(self):
         import revision_check as revision
@@ -575,6 +628,47 @@ class ReviewEvidenceTests(unittest.TestCase):
         self.assertTrue(self.check_delivery([note], notes))
         self.assertFalse(self.check_delivery([note], notes + " 摘要级别支持；全文未取得"))
 
+    def test_abstract_locator_and_access_notice_are_independent(self):
+        note = dict(evidence_note(), action="reuse")
+        src = note["sources"][0]
+        src.update(access_level="abstract", locator="Abstract")
+
+        def check(location, disclosure):
+            notes = f"{src['reference']}（{location}） {src['observed_support']} {note['conclusion']} {disclosure}"
+            return self.check_delivery([note], notes)
+
+        for notice in ("摘要级别支持，全文未取得", "摘要级别支持；全文未取得",
+                       "摘要级别支持, 全文未取得", "Abstract-level support; full text not obtained"):
+            with self.subTest(notice=notice):
+                self.assertEqual(check("摘要", notice), [])
+                self.assertIn("show locator", str(check("", notice)))
+        self.assertIn("disclose abstract-only", str(check("摘要", "摘要级别支持")))
+        src["locator"] = "摘要"
+        self.assertEqual(check("Abstract", "摘要级别支持，全文未取得"), [])
+        self.assertIn("show locator", str(check("Methods", "摘要级别支持；全文未取得")))
+
+    def test_abstract_alias_is_limited_to_section_labels(self):
+        note = dict(evidence_note(), action="reuse")
+        src = note["sources"][0]
+        src.update(locator="Abstract", observed_support="Abstract text.")
+        notes = f"{src['reference']}（摘要） 摘要 text. {note['conclusion']}"
+        self.assertIn("show observed_support", str(self.check_delivery([note], notes)))
+        src.update(locator="Abstract, line 5", observed_support="Original text.")
+        notes = f"{src['reference']}（摘要） Original text. {note['conclusion']}"
+        self.assertIn("show locator", str(self.check_delivery([note], notes)))
+
+    def test_managed_context_abstract_needs_a_location_besides_disclosure(self):
+        review = module("review_evidence")
+        key = "a" * 64
+        receipt = dict(passage_key=key, opened=["10.1234/test"], partial=True,
+                       search_rows=1, uncertain=0, unavailable=0)
+        src = dict(evidence_note()["sources"][0], relation="context", reference="10.1234/test",
+                   access_level="abstract", locator="Abstract")
+        notes = " ".join((src["reference"], src["observed_support"], src["applicability"]))
+        with patch.dict(os.environ, PP_HOST_REVIEW=json.dumps(receipt)):
+            self.assertEqual(review._host_check(key, [src], notes + "（摘要）", {}, []), [])
+            self.assertTrue(review._host_check(key, [src], notes + " Abstract-level support; full text not obtained", {}, []))
+
     def test_inspected_passage_needs_the_recommendation_where_the_author_can_read_it(self):
         note = dict(evidence_note(), action="read",
                     conclusion="Keep the revised scale name here because the items changed.")
@@ -594,6 +688,97 @@ class ReviewEvidenceTests(unittest.TestCase):
         self.assertIn("REVIEW-02", str(self.check_delivery([note, other], notes)))
         self.assertFalse(self.check_delivery([note, other], notes + "\n" + other["conclusion"]))
 
+    def test_absent_public_paper_cannot_replace_a_lookup_at_delivery(self):
+        import revision_check as revision
+        record, note, _ = self.reading_case()
+        note.pop("search")
+        note.update(action="blocked", barrier="missing_material", sources=[], evidence_status="UNRESOLVED",
+                    coverage_limit="未附全文或完整题录。", search_note="只查过本地稿件")
+        record["display_text"] += note["coverage_limit"]
+        for issues in ([note["issue_id"]], []):
+            with self.subTest(issues=issues), patch.dict(record, evidence_issues=issues), \
+                    tempfile.TemporaryDirectory() as root:
+                with self.assertRaises(revision.EvidenceRequired) as exc:
+                    revision.save_candidate(root, record)
+                error = exc.exception.result()
+                self.assertIn("search", " ".join(error["errors"]))
+                self.assertIn("author_material", error["literature_support"])
+                self.assertFalse(list(Path(root).glob("*.txt")))
+        with tempfile.TemporaryDirectory() as root:
+            note.update(action="search", search={"source": "OpenAlex", "query": "adaptation validation",
+                                                 "status": "not_found"},
+                        coverage_limit="检索未命中，尚不能判断。")
+            note.pop("barrier")
+            record["display_text"] += note["coverage_limit"]
+            self.assertEqual(revision.save_candidate(root, record)["status"], "CANDIDATE_SAVED")
+
+    def test_only_named_author_materials_can_bypass_lookup_as_missing(self):
+        import revision_check as revision
+        record, note, _ = self.reading_case()
+        note.pop("search")
+        note.update(action="blocked", sources=[], evidence_status="UNRESOLVED",
+                    question="作者实际使用了哪一版？", coverage_limit="还缺本研究未公开的施测问卷。")
+        record["display_text"] += note["coverage_limit"]
+        with tempfile.TemporaryDirectory() as root:
+            for barrier in ("authorization", "offline"):
+                with patch.dict(note, barrier=barrier):
+                    self.assertFalse(revision.validate_candidate(record, root))
+            note.update(barrier="missing_material", author_material="施测问卷")
+            # This case still has an open external question. A missing private
+            # item must not discharge it, even when the limitation is visible.
+            self.assertIn("search", str(revision.validate_candidate(record, root)))
+            record["evidence_issues"] = []
+            self.assertFalse(revision.validate_candidate(record, root))
+            for item in (None, " ", True, "访谈记录"):
+                with self.subTest(item=item), patch.dict(note, author_material=item):
+                    self.assertIn("author_material", str(revision.validate_candidate(record, root)))
+            with patch.dict(note, evidence_status="ALIGNED"):
+                self.assertTrue(revision.validate_candidate(record, root))
+            import review_evidence as review
+            errors = review.check_candidate(record, original=record["source_text"], notes=record["display_text"],
+                                            planned={"evidence_issues": [note["issue_id"]]})
+            self.assertIn("search", str(errors))
+
+    def test_missing_private_record_cannot_cover_a_registered_literature_lookup(self):
+        import review_evidence as review, revision_check as revision
+        record, note, _ = self.reading_case()
+        note.pop("search")
+        record.pop("evidence_issues")
+        note.update(action="blocked", barrier="missing_material", sources=[], evidence_status="UNRESOLVED",
+                    author_material="研究记录", coverage_limit="未提供研究记录。")
+        record["display_text"] += note["coverage_limit"]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(tempfile, "tempdir", tmp):
+            root = Path(tmp) / "work"
+            root.mkdir()
+            review.passage_papers(root, record["source_text"], register=[], issue=note["issue_id"])
+            self.assertIn("search", str(revision.validate_candidate(record, root)))
+
+    def test_access_failure_needs_an_attempt_and_is_not_a_zero_hit_search(self):
+        import revision_check as revision
+        record, note, _ = self.reading_case()
+        note.pop("search")
+        note.update(action="blocked", barrier="access", sources=[], evidence_status="UNRESOLVED",
+                    coverage_limit="数据库暂时拒绝查询。")
+        record["display_text"] += note["coverage_limit"]
+        with tempfile.TemporaryDirectory() as root:
+            self.assertTrue(revision.validate_candidate(record, root))
+            search = {"source": "OpenAlex", "query": "adaptation", "status": "access_failed"}
+            note.update(search=search)
+            self.assertFalse(revision.validate_candidate(record, root))
+            for change in ({"source": ""}, {"query": ""}, {"hits": ["10.1234/test"]}, {"status": "not_found"}):
+                with self.subTest(change=change), patch.dict(search, change):
+                    self.assertTrue(revision.validate_candidate(record, root))
+            for action in ("search", "read", "reuse"):
+                with patch.dict(note, action=action):
+                    self.assertTrue(revision.validate_candidate(record, root))
+            note.pop("search")
+            source = dict(evidence_note()["sources"][0], reference="10.1234/test",
+                          access_level="unavailable", locator="", observed_support="",
+                          relation="unresolved", applicability="需要订阅")
+            note.update(sources=[source])
+            record["display_text"] += " 10.1234/test 需要订阅"
+            self.assertFalse(revision.validate_candidate(record, root))
+
     def test_search_and_access_limits_are_distinct_from_positive_support(self):
         note = dict(evidence_note(), action="search", sources=[])
         limit = note["coverage_limit"] + " " + note["conclusion"]
@@ -611,7 +796,8 @@ class ReviewEvidenceTests(unittest.TestCase):
         self.assertTrue(self.check_delivery([dict(note, action="blocked")], limit))
         self.assertTrue(self.check_delivery([dict(note, action="blocked", barrier="access")], limit))
         note.pop("search")  # Offline before any candidates were returned.
-        self.assertFalse(self.check_delivery([dict(note, action="blocked", barrier="access")], limit))
+        self.assertFalse(self.check_delivery([dict(note, action="blocked", barrier="offline")], limit))
+        self.assertTrue(self.check_delivery([dict(note, action="blocked", barrier="access")], limit))
 
     def test_internal_check_must_point_back_to_the_actual_material(self):
         note = dict(evidence_note(), action="internal")
@@ -656,7 +842,7 @@ class ReviewEvidenceTests(unittest.TestCase):
             'axes.paper_type.empirical', 'axes.design_tags.survey', 'axes.design_tags.experiment',
             'axes.design_tags.behavioral-task', 'axes.scope.full', 'axes.risk_threshold.all',
             'conditional_loads.external_evidence', 'shared_loads.evidence', 'shared_loads.source_authority'])
-        self.assertLessEqual(full.total_chars, 12000)
+        self.assertLessEqual(full.total_chars, RESOURCE_BUDGET)
         self.assertTrue(any(r.relative_path.endswith('external-evidence.md') for r in full.resources))
         self.assertTrue(any(r.relative_path.endswith('evidence-note.md') for r in full.resources))
         self.assertFalse(any('journal-fit-style' in r.relative_path for r in full.resources))

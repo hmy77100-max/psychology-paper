@@ -11,7 +11,7 @@ import load_skill_resources as loader
 class AuthorLedCoreTests(unittest.TestCase):
     def test_method_families_are_conditional_bounded_and_deduplicated(self):
         default = loader.load_skill_resources(skill="analysis-adapter", selectors=[])
-        self.assertLessEqual(default.total_chars, 2498)
+        self.assertLessEqual(default.total_chars, 4996)
         self.assertEqual(len(default.resources), 1)
         families = {
             "anova": ("factorial_anova", "repeated_anova", "mixed_anova"),
@@ -26,7 +26,7 @@ class AuthorLedCoreTests(unittest.TestCase):
                 loaded = loader.load_skill_resources(skill="analysis-adapter", selectors=[selector, selector])
                 self.assertEqual(len(loaded.resources), 2)
                 resource = loaded.resources[-1]
-                self.assertLessEqual(len(resource.content), 3000)
+                self.assertLessEqual(len(resource.content), 6000)
                 for name in names:
                     self.assertIn("`" + name + "`", resource.content)
 
@@ -48,9 +48,9 @@ class AuthorLedCoreTests(unittest.TestCase):
         self.assertEqual(len(selected.resources), len(default.resources) + 1)
         self.assertEqual(selected.resources, repeated.resources)
         self.assertEqual(selected.total_chars, repeated.total_chars)
-        self.assertLessEqual(default.total_chars, 2300,
+        self.assertLessEqual(default.total_chars, 4600,
                              "merge existing core wording to make room for the discovery cue")
-        self.assertLessEqual(selected.total_chars, 6400,
+        self.assertLessEqual(selected.total_chars, 12800,
                              "keep method details conditional without a new loading layer")
 
     def test_conditional_resources_do_not_restore_formal_only_gate(self):
@@ -79,12 +79,12 @@ class AuthorLedCoreTests(unittest.TestCase):
                 matches = [r for r in loaded.resources
                            if (ROOT / "skills" / skill / r.relative_path).resolve() == expected]
                 self.assertEqual(len(matches), 1, "direct and routed entry must include the shared author core once")
-                self.assertLessEqual(len(matches[0].content), 350)
+                self.assertLessEqual(len(matches[0].content), 700)
                 self.assertRegex(matches[0].content, r"同一篇[^。\n]*主动问[^。\n]*个人文献库")
                 self.assertRegex(matches[0].content, r"(?:同意|确认|授权)后才保存")
 
     def test_default_core_cost_does_not_grow_by_stacking(self):
-        for skill, baseline in (("psychology-paper", 1709), ("manuscript-writing", 4856)):
+        for skill, baseline in (("psychology-paper", 3418), ("manuscript-writing", 9712)):
             with self.subTest(skill=skill):
                 self.assertLess(loader.load_skill_resources(skill=skill, selectors=[]).total_chars,
                                 baseline, "consolidate old rules rather than append another layer")

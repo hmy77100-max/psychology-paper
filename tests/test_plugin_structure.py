@@ -66,6 +66,17 @@ class PluginStructureTests(unittest.TestCase):
         for name in IMPLEMENTED_SKILLS:
             self.assertTrue((PLUGIN_ROOT / "skills" / name / "SKILL.md").is_file())
 
+    def test_marketplace_description_and_examples_are_visible_before_installation(self):
+        marketplace = json.loads((PLUGIN_ROOT / ".claude-plugin/marketplace.json").read_text(encoding="utf-8"))
+        plugin = json.loads((PLUGIN_ROOT / ".claude-plugin/plugin.json").read_text(encoding="utf-8"))
+        self.assertEqual(marketplace["plugins"][0]["name"], plugin["name"])
+        self.assertEqual(marketplace["plugins"][0]["source"], "./")
+        self.assertTrue(marketplace.get("description", "").strip())
+        intro = (PLUGIN_ROOT / "README.md").read_text(encoding="utf-8").split("## 第一次怎么用")[0]
+        self.assertIn(marketplace["description"], intro)
+        for part in ("原稿", "改稿", "为什么这样改", "作者", "边界"):
+            self.assertIn(part, intro)
+
     def test_readme_distinguishes_claude_loadability_from_business_evaluation(self) -> None:
         readme = (PLUGIN_ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn("claude plugin validate . --strict", readme)
@@ -93,7 +104,7 @@ class PluginStructureTests(unittest.TestCase):
         manifest_path = PLUGIN_ROOT / ".codex-plugin" / "plugin.json"
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         self.assertEqual(manifest["name"], "psychology-paper")
-        self.assertEqual(manifest["version"], "0.9.0")
+        self.assertEqual(manifest["version"], "0.10.0")
         self.assertEqual(manifest["skills"], "./skills/")
         self.assertNotIn("apps", manifest)
         self.assertNotIn("mcpServers", manifest)

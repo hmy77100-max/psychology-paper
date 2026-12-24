@@ -19,6 +19,7 @@
       "abstract": ["./static/fragments/sections/abstract.md"],
       "keywords": ["./static/fragments/sections/keywords.md"],
       "introduction": ["./static/fragments/sections/introduction.md"],
+      "review-body": ["./static/core/paragraph-logic.md"],
       "hypotheses": ["./static/fragments/sections/hypotheses.md"],
       "methods": ["./static/fragments/sections/methods.md"],
       "results": ["./static/fragments/sections/results.md"],

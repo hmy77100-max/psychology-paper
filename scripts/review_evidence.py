@@ -100,6 +100,21 @@ def _in_text(passage, text):
     return " ".join(passage.split()) in " ".join(text.split())
 
 
+_ABSTRACT_NOTICE = re.compile(
+    r"摘要级别支持\s*[,，;；]\s*全文未取得|Abstract-level support\s*[,，;；]\s*full text not obtained",
+    re.IGNORECASE,
+)
+_ABSTRACT_LABEL = re.compile(r"(?<![\w-])(?:摘要|Abstract)(?![\w-])", re.IGNORECASE)
+
+
+def _shown_in_notes(source, field, notes):
+    value = source[field]
+    if field == "locator" and _ABSTRACT_LABEL.fullmatch(value.strip()):
+        # A disclosure names the access level, not the location of the quote.
+        return bool(_ABSTRACT_LABEL.search(_ABSTRACT_NOTICE.sub(" ", notes)))
+    return _in_text(value, notes)
+
+
 def _paper(value):
     """Normalize DOI resolvers and versioned preprints, preserving case in ordinary URL paths."""
     from literature_query import arxiv_identifier, normalize_doi
@@ -192,7 +207,7 @@ def _host_check(key, sources, notes, report, questions):
             required = ["reference", "applicability"]
             if source["access_level"] != "unavailable":
                 required += ["locator", "observed_support"]
-            if not all(_in_text(source[k], notes) for k in required):
+            if not all(_shown_in_notes(source, k, notes) for k in required):
                 errors.append(f"{source['source_id']}: show the source, evidence or access limit and why it was set aside")
                 continue
         remaining -= ids
@@ -286,14 +301,18 @@ def _search_errors(note, notes, revised, tracked, *, multiple=False):
         return ["Supply search with source, query, status and hits for new retrieval. "
                 "Use reuse for author-provided or previously verified papers."]
     if search is not None:
-        if (not isinstance(search, dict) or search.get("status") not in ("not_found", "candidates")
+        if (not isinstance(search, dict) or search.get("status") not in ("not_found", "candidates", "access_failed")
                 or not all(_text(search.get(k)) for k in ("source", "query"))):
             return ["Supply the index, query and actual outcome; record lookup failures as access limits"]
         if search["status"] == "candidates":
             hits = search.get("hits")
             if not isinstance(hits, list) or not hits or not all(_text(h) for h in hits):
                 return ["search.hits must list all returned paper identifiers, including unused papers"]
-        elif search.get("hits") or note["action"] != "search":
+        elif search["status"] == "access_failed":
+            if (note.get("action") != "blocked" or note.get("barrier") != "access"
+                    or search.get("hits") or sources):
+                return ["Use access_failed only for a blocked lookup before results. Account for returned papers separately."]
+        elif search.get("hits") or note.get("action") != "search":
             return ["not_found is for searches with no hits and no claim of direct support"]
     if revised is not None and (search is not None or (tracked and note.get("action") != "internal")
                                 or (multiple and note.get("action") == "reuse")):
@@ -318,12 +337,38 @@ def _search_errors(note, notes, revised, tracked, *, multiple=False):
             if (source["relation"] != "unresolved" or not _in_text(source["reference"], notes)
                     or not _in_text(source["applicability"], notes)):
                 errors.append(f"{sid}: show the inaccessible reference and reason in notes; mark unresolved")
-        elif level == "abstract" and not any(term in notes for term in
-                ("摘要级别支持；全文未取得", "Abstract-level support; full text not obtained")):
+        elif level == "abstract" and not _ABSTRACT_NOTICE.search(notes):
             errors.append(f"{sid}: disclose abstract-only access in the candidate notes")
     for pid in sorted({_paper(h) for h in hits} - existing):
         errors.append(f"{pid}: missing paper review; inspect the source or identify the access barrier")
     return errors
+
+
+def _barrier_errors(note, external):
+    """Check the reported obstacle for this issue, not the availability of the network."""
+    barrier = note.get("barrier")
+    if barrier in ("offline", "authorization"):
+        return []
+    if barrier == "missing_material":
+        if external:
+            return ["This question requires external evidence. Reuse a checked source or search public "
+                    "terms within authorization. Record no hits with search/not_found, or report an "
+                    "actual access, offline or authorization barrier. A missing attachment is insufficient."]
+        item = note.get("author_material")
+        if _text(item) and _in_text(item, note["coverage_limit"]):
+            return []
+        return ["For public literature, search by available authors, years or concepts within the authorized "
+                "scope. A missing PDF or bibliography alone does not prevent lookup. For author-only records, "
+                "name the specific author_material in coverage_limit."]
+    if barrier == "access":
+        # _search_errors checks the actual fields and any returned papers.
+        if note.get("search") is not None or any(
+                s["access_level"] == "unavailable" and s["reference"].strip().casefold() != "original"
+                for s in note["sources"]):
+            return []
+        return ["Report the attempted search (source, query, status=access_failed) or the inaccessible "
+                "reference and reason. Use offline or authorization if a lookup was not permitted."]
+    return ["Identify the actual access, authorization, offline or missing_material barrier"]
 
 
 def reading_coverage(record):
@@ -346,7 +391,8 @@ def _action_errors(note, original, notes, external):
     sources = note["sources"]
     if action == "internal":
         if external:
-            return ["An external evidence question cannot be settled from the manuscript alone"]
+            return ["An external evidence question cannot be settled from the manuscript alone. "
+                    "Reuse inspected sources or search public literature within the authorized scope."]
         if not sources or not all(s["reference"] == "original" and s["access_level"] == "excerpt"
                                   and _in_text(s["observed_support"], original) for s in sources):
             return ["Identify the inspected excerpt of the actual original passage"]
@@ -364,9 +410,7 @@ def _action_errors(note, original, notes, external):
         if note["evidence_status"] != "UNRESOLVED" or not _in_text(note["coverage_limit"], notes):
             errors.append("Keep the issue UNRESOLVED and show the coverage_limit in the candidate notes")
         if action == "blocked":
-            if note.get("barrier") not in ("offline", "authorization", "missing_material", "access"):
-                errors.append("Identify the actual access, authorization, offline or missing_material barrier")
-            return errors
+            return errors + _barrier_errors(note, external)
         search = note.get("search")
         if not isinstance(search, dict) or search.get("status") == "not_found":
             return errors
@@ -379,7 +423,7 @@ def _action_errors(note, original, notes, external):
         return errors + ["Inspect a source addressing this question; metadata and search snippets do not suffice"]
     for source in inspected:
         for key in ("reference", "locator", "observed_support"):
-            if not _in_text(source[key], notes):
+            if not _shown_in_notes(source, key, notes):
                 errors.append(f"{source['source_id']}: show {key} in the candidate notes")
     return errors
 
@@ -393,13 +437,21 @@ _SENTENCE_END = re.compile(
 # Numeric references and ambiguous free-standing years have no stable identity here.
 _YEAR = r"(?:1[5-9]|20)\d{2}[a-z]?"
 _YEARS = rf"{_YEAR}(?:\s*[,，]\s*{_YEAR})*"
-_NAME = r"(?:[A-ZÀ-Þ][A-Za-zÀ-ÿ'’\-]+|[\u4e00-\u9fff]{1,4}?)"
+# A surname can start with one or more particles, including after a group
+# separator. Do not treat arbitrary prose before a capital as part of a name.
+_PARTICLE = r"(?:da|das|de|del|della|den|der|des|di|do|dos|du|la|le|los|ten|ter|van|von|zu|zur)"
+_LATIN = rf"(?:(?<![A-Za-zÀ-ÿ])(?:(?i:{_PARTICLE})\s+){{1,3}})?[A-ZÀ-Þ][A-Za-zÀ-ÿ'’\-]+"
+_HAN = r"[\u4e00-\u9fff]{1,4}?"
+_NAME = rf"(?:{_LATIN}|{_HAN})"
+_LIST_SEP = r"\s*、\s*"
+# A Chinese list prefix before a Latin citation often belongs to the prose.
+_NAMES = rf"(?:{_LATIN}(?:{_LIST_SEP}{_LATIN})*|{_HAN}(?:{_LIST_SEP}{_HAN})*)"
 _JOIN = r"(?:\s+(?i:and)\s+|\s*[&＆和与]\s*)"
 _ETAL = r"(?:\s+(?i:et\s+al)\.?|\s*等人?)"
-_AUTHORS = rf"{_NAME}(?:{_JOIN}{_NAME})?(?:{_ETAL})?"
+_AUTHORS = rf"{_NAMES}(?:{_JOIN}{_NAME})?(?:{_ETAL})?"
 _MARKER = re.compile(
     rf"(?P<narr>{_AUTHORS})\s*[(（]\s*(?P<years>{_YEARS})\s*[）)]"
-    r"|(?:^|(?<=[(（;；]))\s*(?:(?:e\.g\.,|see also|see)\s+|(?:如|例如|参见)\s*(?=[A-Z]))?"
+    rf"|(?:^|(?<=[(（;；]))\s*(?:(?:e\.g\.,|see also|see)\s+|(?:如|例如|参见)\s*(?={_LATIN}))?"
     rf"(?P<paren>{_AUTHORS})\s*[,，]\s*(?P<group>{_YEARS})(?=\s*[,，;；)）]|$)"
 )
 
@@ -412,15 +464,20 @@ def _markers(text):
         if match["narr"] and author.isupper():
             continue  # software, task and instrument labels with a year
         # Do not swallow Chinese prose preceding a surname or a year in brackets.
-        if match["narr"] and re.fullmatch(r"[\u4e00-\u9fff]+", author):
-            # Without a comma, coauthor or 等 even a date label looks like a surname.
-            if not re.search(r"等人?$|[和与]", author):
+        if re.fullmatch(r"[\u4e00-\u9fff、\s]+", author):
+            if match["narr"]:
+                if match.start() and text[match.start()-1].isalpha():
+                    continue
+                author = re.sub(r"^(?:根据|参见|沿用|采用|参考|例如|依据)", "", author)
+                if match.start() and text[match.start()-1] in ")）":
+                    author = re.sub(r"^[和与]", "", author)
+            # A bare enumeration before a year may just be a list of measures.
+            if (match["narr"] or "、" in author) and not re.search(r"等人?$|[和与]", author):
                 continue
-            if match.start() and text[match.start()-1].isalpha():
-                continue
-            author = re.sub(r"^(?:根据|参见|沿用|采用|参考|例如|依据)", "", author)
         author = re.sub(_ETAL + "$", " et al.", author)
-        author = re.sub(_JOIN, " & ", author)
+        # Preserve every displayed surname, including disambiguating coauthors
+        # before 等. Normalize separators identically for both citation forms.
+        author = re.sub(rf"{_LIST_SEP}|{_JOIN}", " & ", " ".join(author.split()))
         for year in re.findall(_YEAR, match["years"] or match["group"]):
             found.setdefault(f"{author} {year}", []).append(match)
     return found

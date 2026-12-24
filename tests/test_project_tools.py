@@ -54,6 +54,175 @@ def local_candidate(root, number, source, spans, original):
 
 
 class ProjectToolTests(unittest.TestCase):
+    def journal(self, root, record, *args, ok=True):
+        run = subprocess.run([sys.executable, "-X", "utf8", str(INIT.with_name("revision_check.py")),
+                              "journal", "--project-root", str(root), "--save", "--record", "-", *args],
+                             input=json.dumps(record), capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(run.returncode == 0, ok, run.stderr + run.stdout)
+        return json.loads(run.stdout)
+
+    def observation_record(self):
+        return {"journal_name": "Example", "display_text": "\n研究中的具体条件\n|问题|取舍|\n|---|---|\n|一|A|  \n",
+                "observed_style": [{"dimension": "证据综合", "source": "10.1111/example §3",
+                    "observation": "先对照两个条件", "implication": "本稿可保留例外",
+                    "sections": ["review-body"]}]}
+
+    def test_journal_legacy_observations_keep_sources_and_skip_unrelated_policy(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            paper = root / "paper.txt"
+            paper.write_bytes(b"untouched")
+            self.create_project(root, paper, "--journal", "Example")
+            state = root / ".psychology-paper" / "PROJECT.md"
+            profile = state.with_name("JOURNAL_PROFILE.md")
+            data, body = read_frontmatter(state)
+            data["optional_state_files"]["journal_profile"] = str(profile)
+            write_frontmatter(state, data, body)
+            row = {"doi": "10.1111/example", "focus": "条件比较"}
+            write_frontmatter(profile, {"status": "approved", "journal_name": "Example",
+                "observed_style": [row]}, "## 二、写作基准\n保留具体实验条件。\n## 三、官方要求\n不应加载")
+            def guidance():
+                return run_script(INIT.with_name("load_skill_resources.py"),
+                    "--project-root", raw, "--skill", "manuscript-writing",
+                    "--select", "axes.task.local-edit", "--select", "axes.section.review-body")
+            r = guidance()
+            self.assertEqual(r.returncode, 0, r.stderr)
+            block = json.loads(r.stdout.splitlines()[-1])["journal_guidance"]
+            self.assertEqual(block["observed_style"], [row])
+            self.assertIn("保留具体实验条件", str(block))
+            self.assertNotIn("不应加载", str(block))
+            data["journal"]["name"] = "New"
+            write_frontmatter(state, data, body)
+            self.assertNotIn("保留具体实验条件", guidance().stdout)
+
+    def test_journal_preserves_shown_observations_and_requires_matching_confirmation(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            directory = root / ".psychology-paper"
+            profile = directory / "JOURNAL_PROFILE.md"
+            record = self.observation_record()
+            bad = self.observation_record()
+            del bad["observed_style"][0]["observation"]
+            self.journal(root, bad, ok=False)
+            self.assertFalse(directory.exists())
+            budget = {"limit": 5000, "source_url": "https://example.org/guide", "unit": "words"}
+            shown = self.journal(root, dict(record, body_budget=budget))
+            draft = directory / "JOURNAL_PROFILE.candidate.md"
+            self.assertFalse(profile.exists())
+            self.assertFalse((directory / "PROJECT.md").exists())
+            self.assertIn(record["display_text"], shown["display_text"])
+            self.assertIn("本稿可保留例外", shown["display_text"])
+            self.assertEqual(read_frontmatter(draft)[1], shown["display_text"])
+            approve = ("--intent", "APPROVE_CURRENT", "--author-response", "保留这份档案")
+            ref = {"sha256": shown["sha256"]}
+            self.journal(root, ref, "--intent", "APPROVE_CURRENT", ok=False)
+            self.journal(root, dict(ref, display_text="换一版"), *approve, ok=False)
+            before = draft.read_bytes()
+            draft.write_bytes(before + b"edit")
+            self.journal(root, ref, *approve, ok=False)
+            self.assertFalse(profile.exists())
+            draft.write_bytes(before)
+            saved = self.journal(root, ref, *approve)
+            self.assertEqual(saved["status"], "JOURNAL_APPROVED")
+            self.assertFalse(draft.exists())
+            data, body = read_frontmatter(profile)
+            self.assertEqual(data["observed_style"], record["observed_style"])
+            self.assertEqual(body, shown["display_text"])
+            self.assertEqual(data["scope"], "standalone")
+            self.assertEqual(data["status"], "approved")
+            self.assertFalse((directory / "PROJECT.md").exists())
+            old = profile.read_bytes()
+            next_draft = self.journal(root, dict(record, display_text="下一版"))
+            self.assertEqual(read_frontmatter(draft)[0]["body_budget"], budget)
+            self.assertEqual(profile.read_bytes(), old)
+            self.journal(root, ref, *approve, ok=False)
+            profile.write_bytes(old + b"\nextra")
+            self.journal(root, {"sha256": next_draft["sha256"]}, *approve, ok=False)
+            self.assertEqual(profile.read_bytes(), old + b"\nextra")
+
+    def test_journal_links_existing_project_only_on_approval_and_never_switches_target(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            manuscript = root / "paper.txt"
+            manuscript.write_bytes(b"untouched")
+            self.create_project(root, manuscript, "--journal", "Example")
+            state = root / ".psychology-paper" / "PROJECT.md"
+            before = state.read_bytes()
+            record = self.observation_record()
+            self.journal(root, dict(record, journal_name="Another"), ok=False)
+            draft = self.journal(root, record)
+            self.assertEqual(state.read_bytes(), before)
+            self.journal(root, {"sha256": draft["sha256"]}, "--intent", "APPROVE_CURRENT",
+                         "--author-response", "按这个")
+            project = read_frontmatter(state)[0]
+            profile = root / project["optional_state_files"]["journal_profile"]
+            self.assertEqual(read_frontmatter(profile)[1], draft["display_text"])
+            self.assertEqual(read_frontmatter(profile)[0]["scope"], "project")
+            self.assertEqual(run_script(VALIDATE, "--project-root", str(root)).returncode, 0)
+            self.assertEqual(manuscript.read_bytes(), b"untouched")
+            state.unlink()
+            self.journal(root, record, ok=False)
+
+    def test_journal_pending_returns_version_only_and_survives_promotion(self):
+        for with_approved in (False, True):
+            with self.subTest(approved=with_approved), tempfile.TemporaryDirectory() as raw:
+                root = Path(raw)
+                record = self.observation_record()
+                if with_approved:
+                    first = self.journal(root, record)
+                    self.journal(root, {"sha256": first["sha256"]}, "--intent", "APPROVE_CURRENT",
+                                 "--author-response", "原版可以。")
+                record["observed_style"][0]["observation"] = "尚未通过的具体观察"
+                draft = self.journal(root, record)
+                paper = root / "paper.txt"
+                paper.write_bytes(b"original")
+                self.create_project(root, paper)
+                request = ("--project-root", raw, "--skill", "manuscript-writing", "--select",
+                           "axes.task.local-edit", "--select", "axes.section.review-body")
+                result = run_script(INIT.with_name("load_skill_resources.py"), *request)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn("尚未通过的具体观察", result.stdout)
+                pending = json.loads(result.stdout.splitlines()[-1])["pending_journal"]
+                self.assertEqual(pending["sha256"], draft["sha256"])
+                self.assertIn("APPROVE_CURRENT", pending["next_action"])
+                active = self.journal(root, {"sha256": pending["sha256"]}, "--intent", "APPROVE_CURRENT",
+                                      "--author-response", "就把刚才这些写法留着吧。")
+                self.assertEqual(active["display_text"], draft["display_text"])
+                reread = run_script(INIT.with_name("load_skill_resources.py"), *request)
+                self.assertIn("尚未通过的具体观察", reread.stdout)
+                self.assertNotIn("pending_journal", reread.stdout)
+                self.assertEqual(paper.read_bytes(), b"original")
+
+    def test_journal_pending_ignored_and_approved_version_usable_across_sessions(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            record = self.observation_record()
+            record["observed_style"].append(dict(record["observed_style"][0],
+                sections=["discussion"], observation="仅适合讨论"))
+            draft = self.journal(root, record)
+            def guidance():
+                result = run_script(INIT.with_name("load_skill_resources.py"),
+                    "--project-root", str(root), "--skill", "manuscript-writing",
+                    "--select", "axes.task.local-edit", "--select", "axes.section.review-body")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return result.stdout
+            self.assertNotIn("journal_guidance", guidance())
+            self.journal(root, {"sha256": draft["sha256"]}, "--intent", "APPROVE_CURRENT",
+                         "--author-response", "确认")
+            self.journal(root, dict(record, observed_style=[]))
+            found = json.loads(guidance().splitlines()[-1])["journal_guidance"]
+            self.assertEqual(found["observed_style"], record["observed_style"][:1])
+            self.assertNotIn("仅适合讨论", str(found))
+            paper = root / "paper.txt"
+            paper.write_bytes(b"untouched")
+            wrong = run_script(INIT, "--project-root", raw, "--manuscript", str(paper),
+                               "--confirm-create", "--journal", "Other")
+            self.assertNotEqual(wrong.returncode, 0)
+            self.assertFalse((root / ".psychology-paper" / "PROJECT.md").exists())
+            self.create_project(root, paper)
+            self.assertEqual(json.loads(guidance().splitlines()[-1])["journal_guidance"], found)
+
+
     def test_init_keeps_only_explicit_choices_matching_verified_local_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -184,6 +353,38 @@ class ProjectToolTests(unittest.TestCase):
                     self.assertEqual(flow["merge_base"]["sha256"], hashlib.sha256(extract.read_bytes()).hexdigest())
                     self.assertEqual(flow["merge_base"]["unit_spans"], {candidate.stem: [[0, 1], [2, 3]]})
                     self.assertEqual(flow["units"][0]["candidate_location"]["path"], candidate.name)
+
+    def test_previous_word_snippet_key_needs_unique_source_version_and_occurrence(self):
+        for case in ("unique", "empty-line", "ambiguous", "first-repeated", "wrong-source", "wrong-version"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as raw:
+                root = Path(raw)
+                source = root / "review.docx"
+                lines = ["Title", "Passage", "Passage" if case == "ambiguous" else "Discussion"]
+                if case == "first-repeated":
+                    lines[0] = "Passage"
+                with ZipFile(source, "w") as archive:
+                    archive.writestr("word/document.xml",
+                        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>'
+                        + "".join(f"<w:p><w:r><w:t>{s}</w:t></w:r></w:p>" for s in lines)
+                        + '</w:body></w:document>')
+                original = root / "unrelated.docx"
+                original.write_bytes(source.read_bytes())
+                f = local_candidate(root, "10000", original if case == "wrong-source" else source,
+                                    [[6, 13]] if case == "empty-line" else [[0, 7]], "Passage")
+                if case == "wrong-version":
+                    with ZipFile(source, "a") as archive:
+                        archive.writestr("part", "updated")
+                text = root / "verified.txt"
+                text.write_bytes(("\n\n" if case == "empty-line" else "\n").join(lines).encode())
+                state, warnings = self.create_project(root, source, "--extraction", str(text))
+                units = state["revision"]["units"]
+                if case in ("unique", "empty-line"):
+                    self.assertEqual(units[0]["spans"], [[7, 14]] if case == "empty-line" else [[6, 13]], warnings)
+                    self.assertEqual(units[0]["status"], "PENDING")
+                    self.assertEqual(units[0]["candidate_location"]["path"], f.name)
+                else:
+                    self.assertEqual(units, [])
+                    self.assertIn(f.name, warnings)
 
     def test_init_requires_explicit_confirmation(self) -> None:
         with tempfile.TemporaryDirectory(prefix="心理学项目-") as raw:

@@ -14,9 +14,11 @@ from xml.parsers import expat
 import zipfile
 
 from candidate_ids import numbered_txts, standalone_suffix
-from project_state import extract_json_frontmatter, render_json_frontmatter
+from project_state import (PROFILE, extract_json_frontmatter, local_choices, local_workspace,
+                           parse_frontmatter, render_json_frontmatter, standalone_journal)
 from revision_check import (
-    LABELS, _batch_path, _candidate_sections, _review_lock, _word_edits, passage_at_spans, resolve, text_of,
+    LABELS, _batch_path, _candidate_sections, _docx_text, _local_selection, _review_lock,
+    _word_edits, passage_at_spans, resolve, text_of,
 )
 from workflow_guards import calculate_body_budget
 
@@ -113,28 +115,52 @@ def _recover_spans(text, original, identity, suffix):
     raise ValueError("Cannot verify the source path, version and ranges against the original passage")
 
 
-def _inherit_local(state, root, manuscript, source_data, extraction):
+def _word_snippet(text, original):
+    """Translate a verified, single Word passage only when its position is unique."""
+    start = text.find(original)
+    if start < 0 or text.find(original, start + 1) >= 0:
+        raise ValueError("The original Word passage is missing or ambiguous. Confirm its location")
+    return [[start, start + len(original)]]
+
+
+def _inherit_local(state, root, manuscript, source_data, extraction, saved=()):
     entries = numbered_txts(root)
+    index = local_workspace(root)[1].get("candidates", {})
     counts = Counter(number for number, _ in entries)
     state["issued_candidate_ids"] = sorted(counts)
     candidates = [(number, path) for number, path in entries
-                  if re.fullmatch(r"-candidate-[0-9a-f]{16}\.txt", path.name[5:])]
+                  if re.fullmatch(r"-candidate-[0-9a-f]{16}\.txt", path.name[5:])
+                  and not index.get(path.name, {}).get("superseded_by")]
     if not candidates and extraction is None:
+        if saved:
+            raise ValueError("Missing local TXT for a recorded author decision")
         return
 
     flow = state["revision"]
     source_hash = state["source_sha256"]
     identity = [os.path.normcase(str(manuscript)), source_hash]
     try:
-        base, data, text = _whole_text(root, manuscript, source_data, extraction)
+        computed = (bool(saved) and not extraction and manuscript.suffix.lower() == ".docx"
+                    and not (root / f"{manuscript.stem}_核对文本.txt").exists())
+        if computed:
+            if not manuscript.is_relative_to(root):
+                raise ValueError("The source is outside this project")
+            text = _docx_text(source_data)
+            base, data = manuscript, text.encode("utf-8")
+        else:
+            base, data, text = _whole_text(root, manuscript, source_data, extraction)
     except (OSError, ValueError, RuntimeError, zipfile.BadZipFile, ET.ParseError, expat.ExpatError) as exc:
         names = ", ".join(path.name for _, path in candidates) or "whole text"
+        if saved:
+            raise ValueError(f"Cannot import local decisions for {names}: {exc}") from exc
         print(f"Unbound {names}: {exc}. Check --extraction against the complete manuscript.", file=sys.stderr)
         return
     flow["merge_base"] = {
         "scope": "whole", "path": str(base), "sha256": hashlib.sha256(data).hexdigest(),
         "source_sha256": source_hash, "unit_spans": {},
     }
+    if computed:
+        flow["merge_base"]["computed_from"] = "word-paragraphs"
     recovered = []
     for number, path in candidates:
         try:
@@ -146,7 +172,27 @@ def _inherit_local(state, root, manuscript, source_data, extraction):
             mode, (original, _, _) = _candidate_sections(path.read_bytes())
             if standalone_suffix(["source_text", original]) == path.name[5:]:
                 raise ValueError("Pasted text has no verified manuscript ranges")
-            spans = _recover_spans(text, original, identity, path.name[5:])
+            suffix = path.name[5:]
+            word = manuscript.suffix.lower() == ".docx"
+            entry = index.get(path.name)
+            if (entry and resolve(entry["source"], root) == manuscript and entry["sha256"] == source_hash
+                    and standalone_suffix([*identity, entry["spans"]]) == suffix
+                    and entry["original"] == hashlib.sha256(original.encode()).hexdigest()
+                    and passage_at_spans(text, entry["spans"]) == original):
+                spans = entry["spans"]
+            elif word and standalone_suffix([*identity, [[0, len(original)]]]) == suffix:
+                # Older single-passage extractions start at zero, even in the middle of a file.
+                spans = _word_snippet(text, original)
+            else:
+                try:
+                    spans = _recover_spans(text, original, identity, suffix)
+                except ValueError:
+                    if not word or computed:
+                        raise
+                    # A complete verified extraction may use extra blank lines between paragraphs.
+                    if len(_recover_spans(_docx_text(source_data), original, identity, suffix)) != 1:
+                        raise
+                    spans = _word_snippet(text, original)
             recovered.append((path, mode, spans))
         except (OSError, ValueError, RuntimeError) as exc:
             print(f"Unbound {path.name}: {exc}", file=sys.stderr)
@@ -156,6 +202,9 @@ def _inherit_local(state, root, manuscript, source_data, extraction):
         conflicts = [other.name for other, _, ranges in recovered if other != path
                      and any(a < d and c < b for a, b in spans for c, d in ranges)]
         if conflicts:
+            if path.name in index or any(name in index for name in conflicts):
+                raise ValueError(f"{path.name}: overlapping batches {', '.join(conflicts)}. "
+                                 "Ask the author which to keep, then save that choice before intake.")
             print(f"Unbound {path.name}: source ranges overlap {', '.join(conflicts)}", file=sys.stderr)
             continue
         flow["merge_base"]["unit_spans"][path.stem] = spans
@@ -166,6 +215,14 @@ def _inherit_local(state, root, manuscript, source_data, extraction):
             "status": "PENDING", "inherited_local": True,
             "candidate_location": {"path": path.name, "heading": LABELS[mode][1]},
         })
+    registered = {u["candidate_location"]["path"]: u for u in flow["units"]}
+    for row in saved:
+        unit = registered.get(row["path"])
+        if not unit:
+            raise ValueError(f"{row['path']}: cannot safely locate this saved choice in the manuscript")
+        _local_selection(root, row)
+        unit.update(status=row["status"], live_choice=True, author_response=row["author_response"],
+                    source_sha256=source_hash)
 
 
 def _inherit_decisions(state, root, source):
@@ -190,6 +247,11 @@ def _inherit_decisions(state, root, source):
             print(f"Unbound decision: {path}", file=sys.stderr)
             continue
         status, words = choice.get("status"), choice.get("author_response")
+        if entry.get("live_choice") and file not in seen:
+            if (choice.get("source") != "user" or status != entry["status"]
+                    or choice.get("decision_status", status) != status):
+                raise ValueError(f"Conflicting choices for {path}; review this passage before project creation")
+            continue
         if (file in seen or choice.get("source") != "user" or status not in ("APPROVED", "RETAINED")
                 or not isinstance(words, str) or not words.strip()
                 or choice.get("decision_status", status) != status
@@ -201,6 +263,70 @@ def _inherit_decisions(state, root, source):
         else:
             entry.update(status=status, live_choice=True, author_response=words, source_sha256=state["source_sha256"])
         seen.add(file)
+
+
+def _prepare_project(project_root, manuscript, *, mode=None, journal=None, budget=None,
+                     extraction=None, decisions=None):
+    """Build the same project for explicit intake and a first authorized local merge."""
+    state, body = extract_json_frontmatter(TEMPLATE)
+    state["project_root"] = str(project_root)
+    state["authoritative_manuscript"] = str(manuscript)
+    source_data = manuscript.read_bytes()
+    state["source_sha256"] = hashlib.sha256(source_data).hexdigest()
+    if mode:
+        state["mode"] = mode
+    state["sources"] = [
+        {
+            "id": "current-manuscript",
+            "path": str(manuscript),
+            "role": "AUTHORITATIVE",
+        }
+    ]
+    if journal:
+        state["journal"] = {"name": journal, "status": "USER_CONFIRMED"}
+    if budget is not None:
+        state["body_budget"] = budget
+    directory = project_root / ".psychology-paper"
+    inherited = standalone_journal(project_root) if directory.exists() else None
+    saved = local_choices(project_root)[1] if directory.exists() else []
+    _inherit_local(state, project_root, manuscript, source_data, extraction, saved)
+    if decisions:
+        _inherit_decisions(state, project_root, decisions)
+    if inherited:
+        if journal and journal != inherited["journal_name"]:
+            raise ValueError("Target journal conflicts with the approved profile")
+        state["journal"] = {"name": inherited["journal_name"], "status": "USER_CONFIRMED"}
+        state["optional_state_files"]["journal_profile"] = ".psychology-paper/" + PROFILE
+    return state, body, inherited, saved
+
+
+def _publish_project(state_path, state, body, inherited):
+    """Publish a checked intake under the candidate lock, preserving any journal profile."""
+    directory = state_path.parent
+    directory.mkdir(exist_ok=True)
+    from analysis_registry import atomic_write, Conflict
+    try:
+        if inherited:
+            profile = directory / PROFILE
+            prior = profile.read_bytes()
+            original = prior.decode("utf-8")
+            header, text = parse_frontmatter(original, profile)
+            if header != inherited:
+                raise ValueError("Journal profile changed during project creation")
+            # Preserve the reviewed Markdown, whitespace and newline convention.
+            front = original[:len(original)-len(text)]
+            updated = re.sub(r'("scope"\s*:\s*)"standalone"', r'\1"project"', front, count=1) + text
+            if parse_frontmatter(updated, profile)[0] != dict(header, scope="project"):
+                raise ValueError("Cannot mark this profile as project-owned")
+            atomic_write(profile, updated, prior)
+        try:
+            atomic_write(state_path, render_json_frontmatter(state, body), None)
+        except (OSError, Conflict):
+            if inherited:
+                atomic_write(profile, original, updated.encode())
+            raise
+    except Conflict as exc:
+        raise ValueError("Project changed during creation") from exc
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -223,22 +349,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Project state already exists: {state_path}", file=sys.stderr)
         return 3
 
-    state, body = extract_json_frontmatter(TEMPLATE)
-    state["project_root"] = str(project_root)
-    state["authoritative_manuscript"] = str(manuscript)
-    source_data = manuscript.read_bytes()
-    state["source_sha256"] = hashlib.sha256(source_data).hexdigest()
-    if args.mode:
-        state["mode"] = args.mode
-    state["sources"] = [
-        {
-            "id": "current-manuscript",
-            "path": str(manuscript),
-            "role": "AUTHORITATIVE",
-        }
-    ]
-    if args.journal:
-        state["journal"] = {"name": args.journal, "status": "USER_CONFIRMED"}
+    body_budget = None
     budget_values = (
         args.body_limit,
         args.body_unit,
@@ -264,7 +375,7 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError as exc:
             print(str(exc), file=sys.stderr)
             return 2
-        state["body_budget"] = {
+        body_budget = {
             "limit": budget.limit,
             "unit": budget.unit,
             "counting_scope": args.body_counting_scope,
@@ -274,15 +385,17 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         with _review_lock(project_root / ".pp-candidate.lock"):
-            _inherit_local(state, project_root, manuscript, source_data, args.extraction)
-            if args.decisions:
-                _inherit_decisions(state, project_root, args.decisions)
-            state_path.parent.mkdir(parents=True, exist_ok=False)
-            state_path.write_text(render_json_frontmatter(state, body), encoding="utf-8")
+            state, body, inherited, _ = _prepare_project(
+                project_root, manuscript, mode=args.mode, journal=args.journal, budget=body_budget,
+                extraction=args.extraction, decisions=args.decisions)
+            _publish_project(state_path, state, body, inherited)
     except (OSError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
     print(f"Created {state_path}")
+    for unit in state["revision"]["units"]:
+        if unit.get("inherited_local"):
+            print(f"{unit['id']}: {unit['status']} ({unit['candidate_location']['path']})")
     return 0
 
 

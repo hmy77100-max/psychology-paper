@@ -2,6 +2,7 @@
 import unittest
 
 from test_review_quality import module
+from test_resource_loader import RESOURCE_BUDGET
 
 
 class ReviewDepthTests(unittest.TestCase):
@@ -38,7 +39,7 @@ class ReviewDepthTests(unittest.TestCase):
         self.assertIn('unchanged manuscript', text)
         self.assertIn('incremental verification', text)
 
-    def test_full_design_and_quality_loads_stay_within_default_budget(self):
+    def test_full_design_and_quality_loads_stay_within_validation_budget(self):
         for selectors in (
             ['axes.paper_type.empirical', 'axes.design_tags.survey',
              'axes.design_tags.experiment', 'axes.design_tags.longitudinal',
@@ -47,4 +48,4 @@ class ReviewDepthTests(unittest.TestCase):
             ['axes.scope.full', 'conditional_loads.quality_review'],
         ):
             with self.subTest(selectors=selectors):
-                self.assertLessEqual(self.load(*selectors).total_chars, 12000)
+                self.assertLessEqual(self.load(*selectors).total_chars, RESOURCE_BUDGET)

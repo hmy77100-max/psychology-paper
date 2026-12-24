@@ -299,6 +299,34 @@ def validate_external_reference(entry, root):
         raise ValueError("external saved artifact reference mismatch")
     return reference
 
+def selected_fields(content, requested):
+    """Resolve only author-selected cells from a complete, immutable controlled run."""
+    run = json.loads(content)
+    errors = validate_result(run)
+    if errors:
+        raise ValueError("Invalid result for field selection: " + json.dumps(errors))
+    keys = ("outcome_id", "term_id", "contrast_id")
+    permitted = {"estimate", "n", "sd", "se", "df", "df_num", "p", "statistic", "ci", "p_adjusted",
+                 "n_by_group", "standardized_estimate", "partial_eta_squared"}
+    if not isinstance(requested, list) or not requested:
+        raise ValueError("Specify the exact result rows and fields selected by the author")
+    selected, seen = [], set()
+    for pick in requested:
+        if not isinstance(pick, dict) or set(pick) != {*keys, "fields"}:
+            raise ValueError("Supply result identities and field names only, never values")
+        fields = pick["fields"]
+        rows = [row for row in run["results"] if all(row.get(k) == pick[k] for k in keys)]
+        identity = tuple(pick[k] for k in keys)
+        if (len(rows) != 1 or not isinstance(fields, list) or not fields or
+                not all(isinstance(f, str) and f in permitted and rows[0].get(f) is not None for f in fields)
+                or len(set(fields)) != len(fields) or identity in seen):
+            raise ValueError("Select a unique result row and available fields from this run")
+        seen.add(identity)
+        selected.append({**pick, "values": {f: rows[0][f] for f in fields}})
+    return {**{k: run[k] for k in ("analysis_id", "run_id", "method_id", "spec_hash", "input_hash")},
+            "analysis_context": analysis_context(run), "selected_results": selected}
+
+
 def validate_formal_reference(entry, root):
     for key in ("analysis_id", "spec_hash", "input_hash", "formal_output"):
         if not isinstance(entry.get(key), str) or not entry[key].strip():

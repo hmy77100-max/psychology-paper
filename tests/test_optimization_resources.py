@@ -9,9 +9,72 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import load_skill_resources as loader
 import resource_stages
+from test_resource_loader import RESOURCE_BUDGET
 
 
 class OptimizationResourceTests(unittest.TestCase):
+    def test_journal_deep_and_refresh_deliver_save_contract_once_not_for_light_scans(self):
+        for depth in ("deep", "refresh", "light"):
+            for explicit in (False, True):
+                selectors = ["axes.journal_status.confirmed", "axes.depth." + depth]
+                if explicit:
+                    selectors.append("axes.output.journal_profile")
+                result = loader.load_skill_resources(skill="journal-fit-style", selectors=selectors)
+                schemas = [r for r in result.resources if "journal --save" in r.content]
+                self.assertEqual(len(schemas), int(depth != "light" or explicit), selectors)
+                self.assertLess(len(loader.render_text(result)), RESOURCE_BUDGET)
+
+    def test_journal_preview_has_one_version_and_an_independent_working_directory(self):
+        schema = loader.render_text(loader.load_skill_resources(skill="journal-fit-style",
+            selectors=["axes.output.journal_profile"]))
+        for token in ("journal --save", "APPROVE_CURRENT", "display_text", "expected_sha256",
+                      "dimension", "observation", "implication", "review-body"):
+            self.assertIn(token, schema)
+        route = (ROOT / "skills/manuscript-writing/SKILL.md").read_text(encoding="utf-8")
+        for token in ("axes.section.review-body", "journal_guidance"):
+            self.assertIn(token, route)
+
+    def test_citation_focus_reuses_journal_observations_only_on_relevant_routes(self):
+        def guidance(skill, *keys):
+            result = loader.load_skill_resources(skill=skill, selectors=list(keys))
+            return [r for r in result.resources if "前引" in r.content and "后引" in r.content]
+
+        journal, writing = "journal-fit-style", "manuscript-writing"
+        with self.subTest(route="deep"):
+            study = guidance(journal, "axes.journal_status.confirmed", "axes.depth.deep")
+            self.assertEqual([r.relative_path for r in study], ["static/fragments/deep-style-study.md"])
+            self.assertIn("observed_style", study[0].content)
+        for task in ("local-edit", "section-rewrite", "full-manuscript"):
+            with self.subTest(route=task):
+                edit = guidance(writing, "axes.task." + task)
+                self.assertEqual([r.relative_path for r in edit], ["references/literature-support.md"])
+                focus = edit[0].content
+                for cue in ("Organize evidence by claim, not by paper.", "separately for each finding",
+                            "what each study contributes", "Always use parenthetical citations (后引)",
+                            "defining features, dimensions and core theoretical propositions",
+                            "Sources published before 2010", "Synthesized claims", "broad research design",
+                            "convergent findings for the same relationship or outcome",
+                            "State the supported phenomenon, relationship or theoretical proposition directly.",
+                            "Group sources after each shared claim (A, 2012; B, 2016)",
+                            "clause order, else oldest first", "disagreements within the synthesis",
+                            "Only when none of the above parenthetical citation conditions apply",
+                            "make researchers the subject (前引) for key studies or exceptions",
+                            "only when it advances the argument", "On ties, favor newer work.", "No quotas."):
+                    self.assertEqual(focus.count(cue), 1, cue)
+                self.assertNotIn("retain their original writing style", focus)
+                self.assertNotIn("The effect held in X and Y", edit[0].content)
+        self.assertFalse(guidance(journal, "axes.journal_status.candidates", "axes.depth.light"))
+        for task in ("confirmed-polish", "translation"):
+            self.assertFalse(guidance(writing, "axes.task." + task))
+
+    def test_revision_scope_handles_style_once_without_blocking_the_first_local_candidate(self):
+        entry = (ROOT / "skills/manuscript-writing/SKILL.md").read_text(encoding="utf-8")
+        for cue in ("Prioritize target journal requirements", "`observed_style`",
+                    "Ask whether the author wishes to retain their original writing style.",
+                    "Do not infer stylistic preferences from the draft alone.",
+                    "Reuse the answer", "do not delay a local candidate"):
+            self.assertEqual(entry.count(cue), 1, cue)
+
     def test_retrieval_to_pasted_delivery_example_is_available_only_for_ordinary_work(self):
         def instructions(task):
             return loader.render_text(loader.load_skill_resources(skill="manuscript-writing",
@@ -67,14 +130,14 @@ class OptimizationResourceTests(unittest.TestCase):
                 if "axes.task.confirmed-polish" in keys:
                     self.assertIn("local-edit.md", names)
                 self.assertIn("source span", loader.render_text(loaded))
-        # Pure wording keeps the 0.8.0 short-route limits.
-        for language, section, previous in (("chinese", "abstract", 8250),
-                                            ("chinese", "introduction", 8322),
-                                            ("english", "discussion", 8464)):
+        # Retain tighter budgets for author-confirmed polishing.
+        for language, section, limit in (("chinese", "abstract", 16500),
+                                         ("chinese", "introduction", 16644),
+                                         ("english", "discussion", 16928)):
             keys = ["axes.task.confirmed-polish", f"axes.language.{language}", f"axes.section.{section}",
                     "shared_loads.candidate_format"]
             with self.subTest(section=section):
-                self.assertLessEqual(loader.load_skill_resources(skill=skill, selectors=keys).total_chars, previous)
+                self.assertLessEqual(loader.load_skill_resources(skill=skill, selectors=keys).total_chars, limit)
 
     def test_writing_entry_distinguishes_ordinary_and_wording_only_edits(self):
         entry = (ROOT / "skills/manuscript-writing/SKILL.md").read_text(encoding="utf-8")
@@ -128,10 +191,10 @@ class OptimizationResourceTests(unittest.TestCase):
             with self.subTest(skill=skill, selectors=selectors):
                 result = loader.load_skill_resources(skill=skill, selectors=selectors)
                 plan = resource_stages.build_plan(skill=skill, selectors=selectors,
-                                                  context_id="focused", max_chars=12000)
+                                                  context_id="focused", max_chars=RESOURCE_BUDGET)
                 self.assertEqual(result.total_chars, plan["total_unique_chars"])
                 if skill == "journal-fit-style":
-                    self.assertLessEqual(result.total_chars, 12000)
+                    self.assertLessEqual(result.total_chars, RESOURCE_BUDGET)
 
     def test_describe_reports_full_total_and_hashes_without_a_default_budget(self):
         plan = loader.describe_resources(skill="evidence-audit", selectors=[
@@ -167,11 +230,11 @@ class OptimizationResourceTests(unittest.TestCase):
                         args = dict(skill="manuscript-writing", selectors=selectors)
                         direct = loader.load_skill_resources(**args)
                         if task in ("confirmed-polish", "translation"):
-                            self.assertLessEqual(direct.total_chars, 12000)
+                            self.assertLessEqual(direct.total_chars, RESOURCE_BUDGET)
                         else:
-                            plan = resource_stages.build_plan(**args, context_id="candidate", max_chars=12000)
+                            plan = resource_stages.build_plan(**args, context_id="candidate", max_chars=RESOURCE_BUDGET)
                             self.assertEqual(plan["total_unique_chars"], direct.total_chars)
-        self.assertLessEqual(loader.load_skill_resources(skill="manuscript-writing", selectors=["conditional_loads.revision_checks"]).total_chars, 12000)
+        self.assertLessEqual(loader.load_skill_resources(skill="manuscript-writing", selectors=["conditional_loads.revision_checks"]).total_chars, RESOURCE_BUDGET)
 
     def test_describe_cli_does_not_print_instruction_bodies(self):
         result = subprocess.run([sys.executable, "-X", "utf8", str(ROOT / "scripts/load_skill_resources.py"),

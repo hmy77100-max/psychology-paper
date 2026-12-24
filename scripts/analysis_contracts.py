@@ -35,6 +35,9 @@ def describe_method(method):
     """Small public field contract, sharing the validator's actual field lists."""
     if method not in METHODS:
         raise ValueError('method unsupported by controlled runner')
+    runtime = {'runtime_check': 'NOT_CHECKED', 'execution_ready': False,
+               'next_action': 'For an authorized request check the data and dependencies with '
+                              'analysis_runner.py preflight --spec <request.json> before choosing a backend.'}
     if method in R_METHODS:
         details={
             'factors':'object mapping each factor to its ordered observed labels; first level is regression reference',
@@ -65,7 +68,7 @@ def describe_method(method):
                 details.update(random='[{group,slopes:[],correlated:boolean}]',estimation=['ML','REML (LMM only)'],
                                nested_test='optional inference field {predictors:[],interactions:[]}: strictly smaller fixed model, same rows/random effects, ML only')
         return {'status':'METHOD_CONTRACT','schema_version':3,'method':method,'backend':'R',
-                'execution_ready':False,'required_model_fields':list(MODEL_FIELDS[method]),
+                **runtime,'required_model_fields':list(MODEL_FIELDS[method]),
                 'variable_roles':list(VARIABLE_ROLES),
                 'model_options': 'Structured variables/terms only; no executable formulas or automatic selection.',
                 'inference': 'alpha, confidence_level, two-sided alternative; explicit comparison families; mediation bootstrap.',
@@ -74,7 +77,7 @@ def describe_method(method):
                 'scope':'Capability contract, not dependency readiness, validation or authorization.'}
     info = {
         'status': 'METHOD_CONTRACT', 'schema_version': 2, 'method': method,
-        'execution_ready': False, 'required_model_fields': list(MODEL_FIELDS[method]),
+        **runtime, 'backend': 'Python', 'required_model_fields': list(MODEL_FIELDS[method]),
         'variable_roles': list(VARIABLE_ROLES),
         'field_mapping': 'Model fields use variable names; map each to its data column with evidence.',
         'optional_model_fields': {'covariates': 'Only [] supported; no covariate adjustment.'},
